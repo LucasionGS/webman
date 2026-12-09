@@ -300,7 +300,7 @@ func (s *Sudo) stream(ctx context.Context, req *Request) (*helperStream, error) 
 		cancel()
 		return nil, err
 	}
-	hs := &helperStream{s: s, ctx: ctx, cmd: cmd, cancel: cancel, stdin: stdin}
+	hs := &helperStream{s: s, ctx: ctx, cmd: cmd, cancel: cancel, stdin: stdin, stdout: stdout}
 	cmd.Stderr = &hs.stderr
 	if err := cmd.Start(); err != nil {
 		cancel()
@@ -323,6 +323,7 @@ type helperStream struct {
 	cmd    *exec.Cmd
 	cancel context.CancelFunc
 	stdin  io.WriteCloser
+	stdout io.ReadCloser // closed early so a helper blocked on a full pipe exits at once
 	out    *bufio.Reader
 	stderr bytes.Buffer
 	once   sync.Once
@@ -362,6 +363,7 @@ func (h *helperStream) finish() error {
 func (h *helperStream) Close() error {
 	h.closed.Store(true)
 	_ = h.stdin.Close()
+	_ = h.stdout.Close()
 	h.cancel()
 	_ = h.finish()
 	return nil

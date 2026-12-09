@@ -7,7 +7,6 @@
 package logs
 
 import (
-	"context"
 	"time"
 
 	"github.com/LucasionGS/webman/internal/priv"
@@ -68,23 +67,6 @@ type Filter struct {
 	Grep      string        `json:"grep,omitempty"`       // substring on Raw
 }
 
-// Compiled is a Filter with its regexps compiled.
-type Compiled struct {
-	// TODO(builder): fields
-}
-
-// Compile validates and compiles f. Bad regexps or statuses are apperr.BadArgs.
-func (f Filter) Compile() (*Compiled, error) {
-	// TODO(builder)
-	panic("not implemented")
-}
-
-// Match reports whether e passes the filter.
-func (c *Compiled) Match(e *Entry) bool {
-	// TODO(builder)
-	panic("not implemented")
-}
-
 // Query is a read request.
 type Query struct {
 	Kind    Kind   `json:"kind"` // default Access
@@ -97,11 +79,12 @@ type Query struct {
 type GroupBy string
 
 const (
-	ByPath   GroupBy = "path"
-	ByIP     GroupBy = "ip"
-	ByStatus GroupBy = "status"
-	ByUA     GroupBy = "ua"
-	ByMethod GroupBy = "method"
+	ByPath    GroupBy = "path"
+	ByIP      GroupBy = "ip"
+	ByStatus  GroupBy = "status"
+	ByUA      GroupBy = "ua"
+	ByMethod  GroupBy = "method"
+	ByReferer GroupBy = "referer"
 )
 
 // StatsQuery is a stats request.
@@ -128,7 +111,16 @@ type Stats struct {
 	Bots      int       `json:"bots"`
 
 	AvgRequestTime float64 `json:"avg_request_time"` // seconds; 0 when unavailable
+	P50RequestTime float64 `json:"p50_request_time"`
 	P95RequestTime float64 `json:"p95_request_time"`
+	P99RequestTime float64 `json:"p99_request_time"`
+
+	// ErrorLevels counts error log lines per level (error, warn, crit...) in the same window; empty when the error log can't be read.
+	ErrorLevels map[string]int `json:"error_levels,omitempty"`
+	// Truncated is true when a top list was pruned to bound memory, so its counts may be too low.
+	Truncated bool `json:"truncated,omitempty"`
+	// BucketSeconds is the width of one Series bucket.
+	BucketSeconds int `json:"bucket_seconds"`
 
 	Top    map[GroupBy][]Count `json:"top"`
 	Series []Bucket            `json:"series"`
@@ -167,31 +159,4 @@ type Service struct {
 // NewService creates the logs service.
 func NewService(server webserver.Server, exec priv.Executor) *Service {
 	return &Service{server: server, exec: exec}
-}
-
-// Files locates a site's logs from its access_log/error_log directives
-// (falling back to the server defaults), plus rotated siblings when rotated is true.
-func (s *Service) Files(ctx context.Context, site string, kind Kind, rotated bool) ([]LogFile, error) {
-	// TODO(builder)
-	panic("not implemented")
-}
-
-// Read returns the newest q.Limit matching entries in chronological order.
-// Reads backwards from the end of the current file when no time filter needs older files.
-func (s *Service) Read(ctx context.Context, site string, q Query) ([]Entry, error) {
-	// TODO(builder)
-	panic("not implemented")
-}
-
-// Follow streams new matching entries to fn until ctx is cancelled or fn
-// returns an error. Only called when the user asked (`-f`, TUI live tail).
-func (s *Service) Follow(ctx context.Context, site string, q Query, fn func(Entry) error) error {
-	// TODO(builder)
-	panic("not implemented")
-}
-
-// Stats aggregates access log entries.
-func (s *Service) Stats(ctx context.Context, site string, q StatsQuery) (*Stats, error) {
-	// TODO(builder)
-	panic("not implemented")
 }
