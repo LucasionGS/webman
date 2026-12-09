@@ -517,12 +517,9 @@ func (v *Sites) doRemove(site webserver.Site, removeRoot, removeCert bool) tea.C
 	})
 }
 
-// newSite explains that creation arrives with templates.
+// newSite opens the new-site flow in the Templates view.
 func (v *Sites) newSite() tea.Cmd {
-	return ui.Msg(ui.InfoMsg{
-		Title: "New site",
-		Text:  "Creating a site from a template arrives in the next milestone (Templates). Until then you can enable, disable, edit and remove the sites listed here.",
-	})
+	return ui.Msg(ui.SwitchViewMsg{ID: "templates", Arg: "new"})
 }
 
 // Render implements ui.View.

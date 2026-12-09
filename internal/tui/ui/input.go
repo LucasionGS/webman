@@ -17,6 +17,8 @@ type Input struct {
 	Width int
 	// Placeholder is shown while the value is empty.
 	Placeholder string
+	// Mask replaces every character when rendered (passwords); 0 = show the text.
+	Mask rune
 }
 
 // NewInput creates an input holding value, with the cursor at its end.
@@ -101,17 +103,21 @@ func (i *Input) View(t *Theme) string {
 	if len(i.value) == 0 {
 		return lipgloss.NewStyle().Reverse(true).Render(" ") + t.Muted.Render(Truncate(i.Placeholder, w-1))
 	}
+	shown := i.value
+	if i.Mask != 0 {
+		shown = []rune(strings.Repeat(string(i.Mask), len(i.value)))
+	}
 	start := 0
 	if i.pos >= w {
 		start = i.pos - w + 1
 	}
-	end := min(len(i.value), start+w)
-	before := string(i.value[start:i.pos])
+	end := min(len(shown), start+w)
+	before := string(shown[start:i.pos])
 	cursor := " "
 	after := ""
-	if i.pos < len(i.value) {
-		cursor = string(i.value[i.pos])
-		after = string(i.value[i.pos+1 : end])
+	if i.pos < len(shown) {
+		cursor = string(shown[i.pos])
+		after = string(shown[i.pos+1 : end])
 	}
 	return before + lipgloss.NewStyle().Reverse(true).Render(cursor) + after
 }

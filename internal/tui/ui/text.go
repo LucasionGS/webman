@@ -121,3 +121,6 @@ func Fuzzy(query, text string) (score int, ok bool) {
 	}
 	return score - len(t)/8, true
 }
+
+// PlainWidth is the display width of s ignoring ANSI styling.
+func PlainWidth(s string) int { return lipgloss.Width(s) }

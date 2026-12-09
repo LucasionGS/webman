@@ -79,6 +79,12 @@ type View interface {
 	Capturing() bool
 }
 
+// Leaver is implemented by views that hold resources (a running follow, a
+// connection) that must be released when the user switches to another view.
+type Leaver interface {
+	Leave()
+}
+
 // Command is a command palette entry.
 type Command struct {
 	Title string // e.g. "Sites: enable selected"

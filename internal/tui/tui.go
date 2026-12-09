@@ -280,9 +280,17 @@ func (m *model) updateCurrent(msg tea.Msg) (cmd tea.Cmd) {
 
 // switchTo activates view i and loads its data.
 func (m *model) switchTo(i int) tea.Cmd {
+	m.leave()
 	m.active = i
 	m.banner = nil
 	return safe(m.views[i].Init())
+}
+
+// leave tells the current view it is being left.
+func (m *model) leave() {
+	if l, ok := m.current().(ui.Leaver); ok {
+		l.Leave()
+	}
 }
 
 // switchByID activates the view with the message's ID and hands it the message.
