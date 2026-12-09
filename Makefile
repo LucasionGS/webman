@@ -9,7 +9,7 @@ LDFLAGS := -s -w \
 	-X $(PKG)/internal/buildinfo.DefaultTemplateRepo=$(TEMPLATE_REPO)
 GOFLAGS := -trimpath
 
-.PHONY: build build-x64 build-arm64 run test vet lint clean
+.PHONY: build build-x64 build-arm64 release-assets run test vet lint clean
 
 build: build-x64 build-arm64
 
@@ -20,6 +20,14 @@ build-x64:
 build-arm64:
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build $(GOFLAGS) -ldflags "$(LDFLAGS)" -o dist/linux_arm64/bin/$(BINARY) ./cmd/webman
 	ln -sf $(BINARY) dist/linux_arm64/bin/$(ALIAS)
+
+# Release assets as `webman update` and install.sh expect them: one raw binary
+# per platform plus SHA256SUMS, in dist/release.
+release-assets: build
+	rm -rf dist/release && mkdir -p dist/release
+	cp dist/linux_x64/bin/$(BINARY) dist/release/$(BINARY)-linux_x64
+	cp dist/linux_arm64/bin/$(BINARY) dist/release/$(BINARY)-linux_arm64
+	cd dist/release && sha256sum $(BINARY)-linux_x64 $(BINARY)-linux_arm64 > SHA256SUMS
 
 # Usage: make run ARGS="site list"
 run:

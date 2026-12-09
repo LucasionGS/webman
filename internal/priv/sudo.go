@@ -178,7 +178,11 @@ func (s *Sudo) call(ctx context.Context, req *Request, sink progress.Sink) (*Res
 			final = &resp
 			break
 		}
-		if sink != nil {
+		switch {
+		case sink == nil:
+		case resp.Step != "":
+			sink.Step(resp.Step)
+		default:
 			sink.Output(resp.Line)
 		}
 	}

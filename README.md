@@ -1,6 +1,6 @@
 # webman
 
-[![Build and test](https://github.com/LucasionGS/webman/actions/workflows/build.yml/badge.svg)](https://github.com/LucasionGS/webman/actions/workflows/build.yml)
+[![Build and test](https://github.com/LucasionGS/webman/actions/workflows/build.yml/badge.svg)](https://github.com/LucasionGS/webman/actions/workflows/build.yml) [![Release](https://github.com/LucasionGS/webman/actions/workflows/release.yml/badge.svg?branch=release)](https://github.com/LucasionGS/webman/releases/latest)
 
 ## Overview
 webman manages a web server from one fast binary, with a scriptable CLI and a terminal UI. It looks after nginx sites, logs, Let's Encrypt certificates, DNS records and MySQL/MariaDB databases, and can set up new projects from templates.
@@ -12,13 +12,18 @@ webman runs as your own user. Anything that needs root goes through one validate
 On first run webman reads your existing nginx setup and suggests settings from it. It works out the layout (sites-available/enabled or conf.d), where web roots and logs usually live, the web user, PHP-FPM sockets, certbot and MariaDB.
 
 ## Installation
-Build it with Go 1.27 and copy the binary onto your PATH:
+Install the latest release (linux x64 or arm64) to `/usr/local/bin`, with a `wm` alias:
+```bash
+curl -fsSL https://raw.githubusercontent.com/LucasionGS/webman/release/install.sh | bash
+```
+The script downloads the binary from the latest GitHub release, checks it against the release's `SHA256SUMS` and uses sudo only to copy it into place. Set `WEBMAN_VERSION=0.1.0` to pick a version, or `INSTALL_DIR=~/.local/bin` to install without sudo.
+
+Prefer to build it yourself? With Go 1.27:
 ```bash
 make build   # dist/linux_x64/bin/webman and dist/linux_arm64/bin/webman, plus a `wm` symlink
 sudo install -m 755 dist/linux_x64/bin/webman /usr/local/bin/webman
 sudo ln -sf webman /usr/local/bin/wm
 ```
-Each CI run on GitHub also uploads ready-made `linux_x64` and `linux_arm64` builds as artifacts.
 
 Then run `webman` in a terminal. The first start walks you through the setup.
 
@@ -119,6 +124,10 @@ Running `webman` with no arguments in a terminal opens the TUI. Every command be
 - **Command:** `webman api [METHOD] [JSON]`
 - **Description:** Calls any internal API method by name and prints JSON. Run it without a method to list them all. Handy for scripts and remote use: `ssh server webman api site.list`.
 
+### Update
+- **Command:** `webman update [--check] [--force] [--version X.Y.Z]`
+- **Description:** Updates webman to the latest GitHub release. It shows what's new, asks first (`-y` skips that), checks the download's SHA256 and makes sure the new binary runs before swapping it in. If webman lives somewhere root-owned like `/usr/local/bin`, the swap goes through the sudo helper, which fetches the release itself, so nothing can hand it a binary to install. `--check` only tells you whether there's a newer version.
+
 ### Other
 - **Command:** `webman completions bash|fish|zsh` / `webman version`
 - **Description:** Shell completions and the version.
@@ -154,4 +163,5 @@ A template is a folder with a `template.yaml`, a `vhost.conf.tmpl` and an option
 - Root work runs as `sudo webman __priv`, with one JSON request on stdin. Paths are resolved with `openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS)`, and history lives in `/var/lib/webman/history` (root-only).
 - Exit codes: `0` ok, `1` failure, `2` bad arguments, `3` nginx rejected the change (it was undone), `4` sudo needs a password, `5` a required tool is missing.
 - Tests: `make test` for the parsers and policies, `docker/run.sh "$(cat docker/e2e.sh)"` for the end-to-end run in a Debian container, and `docker/pebble.sh` for certificates against a local ACME server.
+- Releases: pushing to the `release` branch publishes a GitHub release `v<version>` whenever the version in `internal/buildinfo/buildinfo.go` has no release yet. Bump it with `./set_version.sh x.y.z`. `make release-assets` builds the same files locally in `dist/release`.
 - Code layout and extension points (DNS providers, database engines, layouts, template sources) are described in [STRUCTURE.md](STRUCTURE.md).

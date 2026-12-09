@@ -17,6 +17,7 @@ import (
 	"github.com/LucasionGS/webman/internal/priv"
 	"github.com/LucasionGS/webman/internal/system"
 	"github.com/LucasionGS/webman/internal/templates"
+	"github.com/LucasionGS/webman/internal/update"
 	"github.com/LucasionGS/webman/internal/webserver"
 	builtin "github.com/LucasionGS/webman/templates"
 
@@ -52,6 +53,7 @@ type App struct {
 	DNS       *dns.Service
 	DB        *db.Service
 	Templates *templates.Service
+	Update    *update.Service
 }
 
 // New loads config and credentials and builds every service. Building is
@@ -101,6 +103,7 @@ func New(opts Options) (*App, error) {
 	a.DNS = dns.NewService(cfg, creds)
 	a.DB = db.NewService(cfg, creds, paths, a.SaveCredentials)
 	a.Templates = templates.NewService(cfg, paths, a.Priv, a.OS, builtin.FS, a.SaveConfig)
+	a.Update = update.NewService(a.Priv)
 	return a, nil
 }
 

@@ -8,14 +8,14 @@ Go module `github.com/LucasionGS/webman`. One binary (`webman`, plus a `wm` syml
 cmd/webman/main.go          entry: argv[0] name, signal ctx, panic guard, cli.Execute(RunTUI: tui.Run)
 templates/                  built-in templates, embedded (embed.go exports FS); one dir per template
 internal/
-  buildinfo/                Version + DefaultTemplateRepo (set with -ldflags -X), Platform()
+  buildinfo/                Version, DefaultTemplateRepo, ReleaseRepo, ReleaseAPI (set with -ldflags -X), Platform()
   textx/                    Safe/SafeStyled: make untrusted text safe to print to a terminal
   apperr/                   error model: *Error{Code 1-5, Message, Hint, Detail}
   progress/                 progress.Sink for long operations (steps + tool output lines)
   config/                   Config (config.yaml), Credentials (credentials.yaml, 0600), Paths, Defaults, key get/set
   system/                   distro detection, install hints, dependency registry, exec, systemd, TTY, public IP
   history/                  snapshot entries, root-side Store, user-side Service over history.Backend
-  priv/                     Transaction + ops, Executor (Local as root | Sudo → `webman __priv`), helper protocol
+  priv/                     Transaction + ops, Executor (Local as root | Sudo → `webman __priv`), helper protocol (incl. self_update: tag only)
   webserver/                server-neutral Server interface + Site, LogRef, Status
   nginx/                    Nginx (implements webserver.Server), Layout strategies, sites CRUD, service control
     parser/                 lossless config parser: AST with byte spans, Editor (text splices), include Tree, nginx -T
@@ -26,6 +26,8 @@ internal/
     cloudflare/             Cloudflare provider (registers "cloudflare")
   db/                       neutral Engine/Conn interfaces + registry + Service (profiles, history, provisioning)
     mysql/                  MariaDB/MySQL engine (registers "mariadb", alias "mysql")
+  update/                   Service: Check / Install of webman itself (in-process when the binary's dir is writable, else priv SelfUpdate)
+    release/                GitHub release lookup, semver, SHA256SUMS, download + verify + smoke test + atomic replace (shared with the helper)
   templates/                Source interface (local, git, dir, builtin), Manifest, availability, render, init steps
   app/                      App: loads config, builds every service; cross-service workflows (Init, CreateSite, RemoveSite, Dashboard)
   api/                      method registry `Register[P, R]`; one file per area
@@ -48,7 +50,9 @@ cli, tui, api ──► app ──► domain packages ──► priv, history, s
 | config | apperr, buildinfo |
 | system | config, apperr, progress |
 | history | apperr (must NOT import priv; commands are stored as argv) |
-| priv | history, system, apperr, progress |
+| update/release | apperr, progress, buildinfo, textx |
+| priv | history, system, apperr, progress, update/release, buildinfo |
+| update | priv, update/release, apperr, progress, buildinfo |
 | webserver | priv, apperr |
 | nginx/parser | nothing internal (pure; reads go through `parser.Loader`) |
 | nginx, nginx/analyze | nginx/parser, webserver, priv, system, config, apperr, progress |

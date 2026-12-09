@@ -13,6 +13,7 @@ import (
 	"github.com/LucasionGS/webman/internal/history"
 	"github.com/LucasionGS/webman/internal/progress"
 	"github.com/LucasionGS/webman/internal/system"
+	"github.com/LucasionGS/webman/internal/update/release"
 )
 
 // Executor runs privileged work. Every service that changes or reads
@@ -55,6 +56,11 @@ type Executor interface {
 	// Follow streams bytes appended to a file from offset (-1 = current end),
 	// surviving rotation like `tail -F`, until ctx is cancelled or the reader is closed.
 	Follow(ctx context.Context, path string, offset int64) (io.ReadCloser, error)
+
+	// SelfUpdate replaces the webman executable that runs as root (the
+	// helper's own resolved executable) with the release tagged tag, from
+	// the compiled-in release source. Nothing is recorded in history.
+	SelfUpdate(ctx context.Context, tag string, sink progress.Sink) (*release.Installed, error)
 }
 
 // FileInfo is a JSON-safe subset of fs.FileInfo.

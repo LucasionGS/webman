@@ -13,6 +13,14 @@ var Version = "0.1.0"
 // any other source.
 var DefaultTemplateRepo = "https://github.com/LucasionGS/webman-templates.git"
 
+// ReleaseRepo is the GitHub repository (`owner/name`) that `webman update`
+// and install.sh take releases from.
+var ReleaseRepo = "LucasionGS/webman"
+
+// ReleaseAPI is the GitHub API base URL used to look up releases. Test builds
+// point it at a mock server with `-X`; nothing at runtime can change it.
+var ReleaseAPI = "https://api.github.com"
+
 // Platform returns the platform string for the running binary, e.g.
 // `linux_x64` or `linux_arm64`.
 func Platform() string {

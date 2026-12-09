@@ -1,0 +1,82 @@
+name: Release
+
+# Every push to the release branch checks the version in internal/buildinfo/buildinfo.go.
+# If there is no GitHub release tagged v<version> yet, it tests, builds and publishes one.
+# Otherwise it does nothing, so bump the version (./set_version.sh x.y.z) to ship.
+on:
+  push:
+    branches: [release]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Release when the version changed
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Read the version
+        id: version
+        run: |
+          VERSION="$(sed -n 's/^var Version = "\(.*\)"/\1/p' internal/buildinfo/buildinfo.go)"
+          if [[ -z "$VERSION" ]]; then
+            echo "Could not read the version from internal/buildinfo/buildinfo.go."
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "Release v$VERSION already exists, nothing to do."
+            echo "new=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "v$VERSION is new, releasing."
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-go@v7
+        if: steps.version.outputs.new == 'true'
+        with:
+          go-version-file: go.mod
+
+      - name: Lint and vet
+        if: steps.version.outputs.new == 'true'
+        run: make lint
+
+      - name: Unit tests
+        if: steps.version.outputs.new == 'true'
+        run: make test
+
+      - name: Build the release assets
+        if: steps.version.outputs.new == 'true'
+        run: make release-assets
+
+      - name: End-to-end test in a Debian container
+        if: steps.version.outputs.new == 'true'
+        run: docker/run.sh "$(cat docker/e2e.sh)"
+
+      - name: Publish the release
+        if: steps.version.outputs.new == 'true'
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          PRERELEASE=""
+          if [[ "$VERSION" == *-* ]]; then
+            PRERELEASE="--prerelease"
+          fi
+          gh release create "v$VERSION" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "webman $VERSION" \
+            --generate-notes \
+            $PRERELEASE \
+            dist/release/webman-linux_x64 \
+            dist/release/webman-linux_arm64 \
+            dist/release/SHA256SUMS \
+            install.sh

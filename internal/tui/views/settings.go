@@ -11,15 +11,17 @@ import (
 	"github.com/LucasionGS/webman/internal/nginx/analyze"
 	"github.com/LucasionGS/webman/internal/progress"
 	"github.com/LucasionGS/webman/internal/tui/ui"
+	"github.com/LucasionGS/webman/internal/update"
 )
 
 var settingsKeys = struct {
-	Up, Down, Edit, Analyze, Refresh, Back key.Binding
+	Up, Down, Edit, Analyze, Update, Refresh, Back key.Binding
 }{
 	Up:      key.NewBinding(key.WithKeys("up", "k"), key.WithHelp("↑/k", "up")),
 	Down:    key.NewBinding(key.WithKeys("down", "j"), key.WithHelp("↓/j", "down")),
 	Edit:    key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "edit")),
 	Analyze: key.NewBinding(key.WithKeys("a"), key.WithHelp("a", "re-run analysis")),
+	Update:  key.NewBinding(key.WithKeys("u"), key.WithHelp("u", "check for updates")),
 	Refresh: key.NewBinding(key.WithKeys("R"), key.WithHelp("R", "reload")),
 	Back:    key.NewBinding(key.WithKeys("esc", "backspace"), key.WithHelp("esc", "back")),
 }
@@ -183,6 +185,8 @@ func (v *Settings) listKey(msg tea.KeyPressMsg) tea.Cmd {
 		return v.startEdit()
 	case key.Matches(msg, k.Analyze):
 		return v.analyze()
+	case key.Matches(msg, k.Update):
+		return v.checkUpdate()
 	case key.Matches(msg, k.Refresh):
 		v.load()
 	}
@@ -272,6 +276,31 @@ func (v *Settings) analyze() tea.Cmd {
 	})
 }
 
+// checkUpdate compares the running version with the latest release and
+// reports the outcome in the status bar. Installing stays a CLI action
+// (`webman update`), since it replaces the running binary.
+func (v *Settings) checkUpdate() tea.Cmd {
+	a := v.ctx.App
+	var res *update.CheckResult
+	return ui.Msg(ui.TaskMsg{
+		Title: "Checking for updates",
+		Run: func(ctx context.Context, sink progress.Sink) (err error) {
+			sink.Step("Asking GitHub for the latest webman release...")
+			res, err = a.Update.Check(ctx)
+			return err
+		},
+		Done: func(err error) tea.Msg {
+			switch {
+			case err != nil:
+				return ui.ErrMsg{Err: err}
+			case res.UpdateAvailable:
+				return ui.StatusMsg{Text: fmt.Sprintf("webman %s is available (you have %s). Run `webman update` to install it.", res.Latest, res.Current)}
+			}
+			return ui.StatusMsg{Text: fmt.Sprintf("webman %s is up to date.", res.Current)}
+		},
+	})
+}
+
 // Render implements ui.View.
 func (v *Settings) Render(width, height int) string {
 	t := v.ctx.Theme
@@ -341,7 +370,7 @@ func (v *Settings) Keys() []key.Binding {
 	case v.editing:
 		return []key.Binding{key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "save")), key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "cancel"))}
 	}
-	return []key.Binding{k.Up, k.Down, k.Edit, k.Analyze, k.Refresh}
+	return []key.Binding{k.Up, k.Down, k.Edit, k.Analyze, k.Update, k.Refresh}
 }
 
 // Commands implements ui.View.
@@ -349,6 +378,7 @@ func (v *Settings) Commands() []ui.Command {
 	return []ui.Command{
 		{Title: "Settings: edit selected", Run: v.startEdit},
 		{Title: "Settings: re-run analysis", Run: v.analyze},
+		{Title: "Settings: check for webman updates", Run: v.checkUpdate},
 	}
 }
 

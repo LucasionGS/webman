@@ -99,6 +99,14 @@ func ServeHelper(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer)
 		resp.Detail, err = l.HistoryGet(ctx, req.ID)
 	case ReqRollback:
 		resp.Entry, err = l.HistoryRollback(ctx, req.ID)
+	case ReqSelfUpdate:
+		if req.Transaction != nil || req.Command != nil || req.Path != "" || req.Pattern != "" || req.ID != "" {
+			err = apperr.BadArg("A self-update request takes only a tag.")
+			break
+		}
+		resp.Update, err = l.SelfUpdate(ctx, req.Tag, progress.Funcs{
+			OnStep: func(msg string) { send(&Response{Step: msg}) },
+		})
 	default:
 		err = apperr.BadArg("Unknown helper request %q.", req.Kind)
 	}

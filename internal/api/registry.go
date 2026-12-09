@@ -177,6 +177,7 @@ func New(a *app.App) *Registry {
 	registerCert(r, a)
 	registerDNS(r, a)
 	registerDB(r, a)
+	registerUpdate(r, a)
 	return r
 }
 
