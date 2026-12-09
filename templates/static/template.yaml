@@ -1,0 +1,10 @@
+name: static
+description: Static files served from the web root
+
+requires:
+  vhost: []
+  init: []
+
+variables:
+  # Subdirectory of the web root that is served, e.g. dist or public. Empty = the web root itself.
+  - { name: public_dir, default: "" }

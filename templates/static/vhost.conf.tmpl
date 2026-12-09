@@ -1,0 +1,21 @@
+# Static site: plain files from the web root.
+server {
+    listen 80;
+    listen [::]:80;
+    server_name {{ .Domain }}{{ range .Aliases }} {{ . }}{{ end }};
+
+    root {{ .Root }}{{ with .Vars.public_dir }}/{{ . }}{{ end }};
+    index index.html index.htm;
+
+    access_log {{ .AccessLog }};
+    error_log {{ .ErrorLog }};
+
+    location / {
+        try_files $uri $uri/ =404;
+    }
+
+    # Hidden files stay private, except ACME challenges.
+    location ~ /\.(?!well-known) {
+        deny all;
+    }
+}

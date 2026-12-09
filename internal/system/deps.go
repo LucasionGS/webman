@@ -29,6 +29,7 @@ type DepStatus struct {
 var Deps = map[string]Dependency{
 	"nginx":     {Name: "nginx", Binaries: []string{"nginx"}, Packages: map[Family]string{FamilyArch: "nginx", FamilyDebian: "nginx"}},
 	"certbot":   {Name: "certbot", Binaries: []string{"certbot"}, Packages: map[Family]string{FamilyArch: "certbot certbot-nginx", FamilyDebian: "certbot python3-certbot-nginx"}},
+	"curl":      {Name: "curl", Binaries: []string{"curl"}, Packages: map[Family]string{FamilyArch: "curl", FamilyDebian: "curl"}},
 	"git":       {Name: "git", Binaries: []string{"git"}, Packages: map[Family]string{FamilyArch: "git", FamilyDebian: "git"}},
 	"php":       {Name: "php", Binaries: []string{"php"}, Packages: map[Family]string{FamilyArch: "php", FamilyDebian: "php-cli"}},
 	"php-fpm":   {Name: "php-fpm", Binaries: []string{"php-fpm"}, Globs: []string{"/usr/sbin/php-fpm*", "/run/php/php*-fpm.sock", "/run/php-fpm/php-fpm.sock"}, Packages: map[Family]string{FamilyArch: "php-fpm", FamilyDebian: "php-fpm"}},

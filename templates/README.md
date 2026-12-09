@@ -9,4 +9,5 @@ Embedded into the binary. One directory per template:
   files/             optional scaffold copied into the web root on --init
 ```
 
-Planned: `static`, `php-fpm`, `reverse-proxy`, `spa`, `laravel`, `node-pm2`.
+Built-ins: `static`, `php` (PHP-FPM), `proxy` (reverse proxy with WebSocket support, `upstream_port`) and `spa`.
+Bigger stacks (Laravel, WordPress, Node) live in the webman-templates git repository.

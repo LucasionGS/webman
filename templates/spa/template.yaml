@@ -1,0 +1,10 @@
+name: spa
+description: Single-page app (React, Vue...) with history-mode routing
+
+requires:
+  vhost: []
+  init: []
+
+variables:
+  # Subdirectory of the web root that holds the build output, e.g. dist. Empty = the web root itself.
+  - { name: public_dir, default: "" }

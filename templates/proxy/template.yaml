@@ -1,0 +1,10 @@
+name: proxy
+description: Reverse proxy to a local app, with WebSocket support
+
+requires:
+  vhost: []
+  init: []
+
+variables:
+  # Port of the app on 127.0.0.1.
+  - { name: upstream_port, prompt: "Upstream port", default: "3000" }

@@ -1,0 +1,28 @@
+# Single-page app: unknown paths fall back to index.html so client-side routing works.
+server {
+    listen 80;
+    listen [::]:80;
+    server_name {{ .Domain }}{{ range .Aliases }} {{ . }}{{ end }};
+
+    root {{ .Root }}{{ with .Vars.public_dir }}/{{ . }}{{ end }};
+    index index.html;
+
+    access_log {{ .AccessLog }};
+    error_log {{ .ErrorLog }};
+
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+
+    # Hashed build assets can be cached for a long time.
+    location ~* \.(?:css|js|woff2?|png|jpe?g|gif|svg|ico|webp)$ {
+        expires 30d;
+        add_header Cache-Control "public";
+        try_files $uri =404;
+    }
+
+    # Hidden files stay private, except ACME challenges.
+    location ~ /\.(?!well-known) {
+        deny all;
+    }
+}

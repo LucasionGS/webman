@@ -1,0 +1,28 @@
+# PHP site served through PHP-FPM ({{ .PhpSocket }}).
+server {
+    listen 80;
+    listen [::]:80;
+    server_name {{ .Domain }}{{ range .Aliases }} {{ . }}{{ end }};
+
+    root {{ .Root }}{{ with .Vars.public_dir }}/{{ . }}{{ end }};
+    index index.php index.html;
+
+    access_log {{ .AccessLog }};
+    error_log {{ .ErrorLog }};
+
+    location / {
+        try_files $uri $uri/ =404;
+    }
+
+    location ~ \.php$ {
+        try_files $uri =404;
+        include fastcgi_params;
+        fastcgi_param SCRIPT_FILENAME $realpath_root$fastcgi_script_name;
+        fastcgi_pass unix:{{ .PhpSocket }};
+    }
+
+    # Hidden files stay private, except ACME challenges.
+    location ~ /\.(?!well-known) {
+        deny all;
+    }
+}

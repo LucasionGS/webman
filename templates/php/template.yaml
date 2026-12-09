@@ -1,0 +1,12 @@
+name: php
+description: PHP site served through PHP-FPM
+
+requires:
+  vhost: [php-fpm]
+  init: []
+
+variables:
+  # PHP version whose FPM socket is used. The default is the latest one found on this host.
+  - { name: php_version, prompt: "PHP version", default: "{{ detect.php_latest }}" }
+  # Subdirectory of the web root that is served, e.g. public. Empty = the web root itself.
+  - { name: public_dir, default: "" }
