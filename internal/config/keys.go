@@ -12,6 +12,7 @@ import (
 	"io"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -429,6 +430,7 @@ func levenshtein(a, b string) int {
 // and checks every known key's value. It returns the parsed Config.
 func Validate(data []byte) (*Config, error) {
 	cfg := Defaults()
+	data = dropObsoleteKeys(data)
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
 	if err := dec.Decode(cfg); err != nil && !errors.Is(err, io.EOF) {
@@ -445,4 +447,39 @@ func Validate(data []byte) (*Config, error) {
 		}
 	}
 	return cfg, nil
+}
+
+// obsoleteKeys are top-level sections that older builds wrote and that are
+// now ignored, so a strict decode of an old config.yaml doesn't fail on them.
+var obsoleteKeys = []string{
+	"history", // history dir and keep moved root-side (/etc/webman/helper.yaml)
+}
+
+// dropObsoleteKeys removes obsoleteKeys from the top level of a YAML
+// document. Input that doesn't parse as a mapping is returned unchanged, so
+// the strict decode reports the real error.
+func dropObsoleteKeys(data []byte) []byte {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil || len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
+		return data
+	}
+	root := doc.Content[0]
+	kept := root.Content[:0]
+	dropped := false
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		if slices.Contains(obsoleteKeys, root.Content[i].Value) {
+			dropped = true
+			continue
+		}
+		kept = append(kept, root.Content[i], root.Content[i+1])
+	}
+	if !dropped {
+		return data
+	}
+	root.Content = kept
+	out, err := yaml.Marshal(&doc)
+	if err != nil {
+		return data
+	}
+	return out
 }
