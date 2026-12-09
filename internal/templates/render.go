@@ -3,6 +3,7 @@ package templates
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -32,7 +33,7 @@ import (
 //	fastcgi_pass unix:{{ .PhpSocket }};
 //
 // Template funcs: `detect` (map of detected host facts, e.g. {{ detect.php_latest }}),
-// `var` ({{ var "name" }}), `default`, `quote` (nginx argument quoting), `slug` (name → identifier, e.g. for nginx variable names).
+// `var` ({{ var "name" }}), `default`, `quote` (nginx argument quoting), `slug` (name → identifier, e.g. for nginx variable names), `shquote` (POSIX shell quoting).
 type RenderContext struct {
 	Domain       string            `json:"domain"`
 	Aliases      []string          `json:"aliases"`
@@ -206,14 +207,22 @@ func funcs(rc *RenderContext) template.FuncMap {
 			}
 			return val
 		},
-		"quote": nginxQuote,
-		"slug":  slug,
+		"quote":   nginxQuote,
+		"slug":    slug,
+		"shquote": shquote,
 	}
 }
 
 // slug turns a name into an identifier: "my-site.example.com" → "my_site_example_com" (for nginx variable names).
 func slug(v string) string {
 	return strings.Trim(nonIdentifier.ReplaceAllString(strings.ToLower(v), "_"), "_")
+}
+
+// shquote quotes a value as one POSIX shell word (single quotes, embedded single quotes escaped). Use it for every
+// value rendered into an init step's `run`. Secrets must not be rendered there
+// at all: read them from the WEBMAN_DB_* environment variables instead.
+func shquote(v string) string {
+	return "'" + strings.ReplaceAll(v, "'", `'\''`) + "'"
 }
 
 // nginxQuote quotes a value as one nginx argument when it needs it.
@@ -374,12 +383,105 @@ func (rc *RenderContext) account() (*account, error) {
 	return a, nil
 }
 
-// chown gives a file created by a root-run webman to the project account (no-op otherwise).
-func (a *account) chown(p string) error {
-	if os.Geteuid() != 0 {
+// Exit codes of the file helper scripts below.
+const (
+	exitNotFound = 2
+	exitSkipped  = 3
+	exitSymlink  = 4
+)
+
+// sh runs a short `sh -c` script as the account and returns its stdout and exit code.
+// All writes into the web root go through here: when webman runs as root the
+// script runs with the account's credentials, so symlinks planted inside a
+// project directory cannot make root read or write files outside of it.
+func (a *account) sh(ctx context.Context, stdin []byte, script string, args ...string) ([]byte, int, error) {
+	cmd := exec.CommandContext(ctx, "sh", append([]string{"-c", script, "sh"}, args...)...)
+	cmd.Dir = "/"
+	cmd.Stdin = bytes.NewReader(stdin)
+	if err := a.drop(cmd); err != nil {
+		return nil, 0, err
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	var exitErr *exec.ExitError
+	switch {
+	case err == nil:
+		return stdout.Bytes(), 0, nil
+	case errors.As(err, &exitErr):
+		if code := exitErr.ExitCode(); code == exitNotFound || code == exitSkipped || code == exitSymlink {
+			return stdout.Bytes(), code, nil
+		}
+		return nil, exitErr.ExitCode(), errors.New(strings.TrimSpace(stderr.String()))
+	}
+	return nil, 0, err
+}
+
+// drop makes cmd run as the account when webman runs as another user (root).
+func (a *account) drop(cmd *exec.Cmd) error {
+	cmd.Env = os.Environ()
+	if os.Geteuid() == a.uid {
 		return nil
 	}
-	return os.Lchown(p, a.uid, a.gid)
+	if os.Geteuid() != 0 {
+		return fmt.Errorf("cannot run as %s without root", a.user.Username)
+	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uint32(a.uid), Gid: uint32(a.gid), Groups: a.groups}}
+	cmd.Env = append(cmd.Env, "HOME="+a.user.HomeDir, "USER="+a.user.Username, "LOGNAME="+a.user.Username)
+	return nil
+}
+
+// mkdir creates dir (and parents) group-writable, refusing a symlink at dir.
+// An existing directory is left alone, and no chmod is done: the setgid bit
+// comes from the parent, and an unprivileged chmod would strip it again.
+func (a *account) mkdir(ctx context.Context, dir string) error {
+	_, code, err := a.sh(ctx, nil, `[ -L "$1" ] && exit 4; [ -d "$1" ] && exit 0; umask 002; mkdir -p -- "$1"`, dir)
+	if code == exitSymlink {
+		return apperr.Failed("Refusing to use %s: it is a symlink.", dir)
+	}
+	if err != nil {
+		return apperr.Failed("Failed to create %s: %v", dir, err)
+	}
+	return nil
+}
+
+// readFile returns the content of a file, or fs.ErrNotExist. A symlink is refused.
+func (a *account) readFile(ctx context.Context, path string) ([]byte, error) {
+	out, code, err := a.sh(ctx, nil, `[ -L "$1" ] && exit 4; [ -e "$1" ] || exit 2; cat -- "$1"`, path)
+	switch {
+	case code == exitSymlink:
+		return nil, apperr.Failed("Refusing to read %s: it is a symlink.", path)
+	case code == exitNotFound:
+		return nil, fs.ErrNotExist
+	case err != nil:
+		return nil, apperr.Failed("Failed to read %s: %v", path, err)
+	}
+	return out, nil
+}
+
+// writeFile writes data to path. A new file gets mode; an existing one keeps
+// its mode. With skipExisting an existing file is left alone (written = false).
+// A symlink is refused.
+func (a *account) writeFile(ctx context.Context, path string, data []byte, mode string, skipExisting bool) (written bool, err error) {
+	skip := "no"
+	if skipExisting {
+		skip = "yes"
+	}
+	script := `[ -L "$1" ] && exit 4
+[ -e "$1" ] && [ "$3" = yes ] && exit 3
+umask 0
+[ -e "$1" ] || { : > "$1" && chmod "$2" "$1"; } || exit 1
+cat > "$1"`
+	_, code, err := a.sh(ctx, data, script, path, mode, skip)
+	switch {
+	case code == exitSymlink:
+		return false, apperr.Failed("Refusing to write %s: it is a symlink.", path)
+	case code == exitSkipped:
+		return false, nil
+	case err != nil:
+		return false, apperr.Failed("Failed to write %s: %v", path, err)
+	}
+	return true, nil
 }
 
 // rootDirMode is the web root mode: group-writable with the group inherited by new files.
@@ -412,11 +514,7 @@ func (s *Service) Scaffold(ctx context.Context, t *Template, rc *RenderContext, 
 		}
 		dest := filepath.Join(rc.Root, filepath.FromSlash(rel))
 		if d.IsDir() {
-			if err := os.MkdirAll(dest, rootDirMode.Perm()); err != nil {
-				return apperr.Failed("Failed to create %s: %v", dest, err)
-			}
-			_ = os.Chmod(dest, rootDirMode)
-			return acct.chown(dest)
+			return acct.mkdir(ctx, dest)
 		}
 		data, err := fs.ReadFile(t.FS, p)
 		if err != nil {
@@ -430,19 +528,18 @@ func (s *Service) Scaffold(ctx context.Context, t *Template, rc *RenderContext, 
 			}
 			data = []byte(text)
 		}
-		if _, err := os.Lstat(dest); err == nil {
-			sink.Output("skipped " + rel + " (already exists)")
-			return nil
-		}
-		mode := fs.FileMode(0o664)
+		mode := "664"
 		if info, err := d.Info(); err == nil && info.Mode()&0o111 != 0 {
-			mode = 0o775
+			mode = "775"
 		}
-		if err := os.WriteFile(dest, data, mode); err != nil {
-			return apperr.Failed("Failed to write %s: %v", dest, err)
+		written, err := acct.writeFile(ctx, dest, data, mode, true)
+		if err != nil {
+			return err
 		}
-		_ = os.Chmod(dest, mode) // the umask must not strip the group bits
-		return acct.chown(dest)
+		if !written {
+			sink.Output("skipped " + rel + " (already exists)")
+		}
+		return nil
 	})
 }
 
@@ -472,7 +569,7 @@ func (s *Service) RunInit(ctx context.Context, t *Template, rc *RenderContext, s
 		if err != nil {
 			return err
 		}
-		env := []string{"WEBMAN_DOMAIN=" + rc.Domain, "WEBMAN_ROOT=" + rc.Root}
+		env := stepEnv(rc)
 		keys := make([]string, 0, len(step.Env))
 		for k := range step.Env {
 			keys = append(keys, k)
@@ -495,6 +592,22 @@ func (s *Service) RunInit(ctx context.Context, t *Template, rc *RenderContext, s
 		}
 	}
 	return nil
+}
+
+// stepEnv is the environment every init step gets. Secrets (the database
+// password) are only passed this way, never rendered into the command line.
+func stepEnv(rc *RenderContext) []string {
+	env := []string{"WEBMAN_DOMAIN=" + rc.Domain, "WEBMAN_ROOT=" + rc.Root}
+	if rc.DB != nil {
+		env = append(env,
+			"WEBMAN_DB_NAME="+rc.DB.Name,
+			"WEBMAN_DB_USER="+rc.DB.User,
+			"WEBMAN_DB_PASSWORD="+rc.DB.Password,
+			"WEBMAN_DB_HOST="+rc.DB.Host,
+			"WEBMAN_DB_PORT="+strconv.Itoa(rc.DB.Port),
+		)
+	}
+	return env
 }
 
 // CheckInitDeps returns apperr.MissingDep for the first missing `requires.init` dependency.
@@ -521,19 +634,15 @@ func stepDir(root, rel string) (string, error) {
 
 // runStep runs `sh -c run` in dir as the account, streaming output lines to sink.
 func runStep(ctx context.Context, acct *account, dir, run string, extraEnv []string, sink progress.Sink) error {
-	if err := os.MkdirAll(dir, 0o775); err != nil {
+	if err := acct.mkdir(ctx, dir); err != nil {
 		return err
 	}
 	cmd := exec.CommandContext(ctx, "sh", "-c", run)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), extraEnv...)
-	if os.Geteuid() != acct.uid {
-		if os.Geteuid() != 0 {
-			return fmt.Errorf("cannot run as %s without root", acct.user.Username)
-		}
-		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uint32(acct.uid), Gid: uint32(acct.gid), Groups: acct.groups}}
-		cmd.Env = append(cmd.Env, "HOME="+acct.user.HomeDir, "USER="+acct.user.Username, "LOGNAME="+acct.user.Username)
+	if err := acct.drop(cmd); err != nil {
+		return err
 	}
+	cmd.Env = append(cmd.Env, extraEnv...)
 	w := progress.Writer(sink)
 	cmd.Stdout, cmd.Stderr = w, w
 	err := cmd.Run()
@@ -565,24 +674,20 @@ func (s *Service) WriteDatabaseEnv(t *Template, rc *RenderContext) error {
 	}
 	sort.Strings(keys)
 
-	existing, err := os.ReadFile(file)
-	if err != nil && !os.IsNotExist(err) {
-		return apperr.Failed("Failed to read %s: %v", file, err)
+	acct, err := rc.account()
+	if err != nil {
+		return err
 	}
-	mode := fs.FileMode(0o640)
-	if fi, err := os.Stat(file); err == nil {
-		mode = fi.Mode().Perm()
+	ctx := context.Background()
+	existing, err := acct.readFile(ctx, file)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(file), rootDirMode.Perm()); err != nil {
-		return apperr.Failed("Failed to create %s: %v", filepath.Dir(file), err)
+	if err := acct.mkdir(ctx, filepath.Dir(file)); err != nil {
+		return err
 	}
-	if err := os.WriteFile(file, upsertEnv(existing, keys, values), mode); err != nil {
-		return apperr.Failed("Failed to write %s: %v", file, err)
-	}
-	if acct, err := rc.account(); err == nil {
-		return acct.chown(file)
-	}
-	return nil
+	_, err = acct.writeFile(ctx, file, upsertEnv(existing, keys, values), "640", false)
+	return err
 }
 
 // upsertEnv sets KEY=value lines in dotenv content: an existing line (also a

@@ -221,3 +221,11 @@ func TestNewTemplate(t *testing.T) {
 		t.Errorf("copied template: %v %v", tpl, err)
 	}
 }
+
+func TestShquote(t *testing.T) {
+	for in, want := range map[string]string{"plain": `'plain'`, "it's": `'it'\''s'`, "a b;$(x)": `'a b;$(x)'`} {
+		if got := shquote(in); got != want {
+			t.Errorf("shquote(%q) = %s, want %s", in, got, want)
+		}
+	}
+}
