@@ -3,6 +3,7 @@ package views
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"charm.land/bubbles/v2/key"
@@ -17,11 +18,12 @@ import (
 const CERT_WARN_DAYS = 14
 
 var certsKeys = struct {
-	Up, Down, Issue, Renew, RenewAll, Delete, Refresh key.Binding
+	Up, Down, Issue, Install, Renew, RenewAll, Delete, Refresh key.Binding
 }{
 	Up:       key.NewBinding(key.WithKeys("up", "k"), key.WithHelp("↑/k", "up")),
 	Down:     key.NewBinding(key.WithKeys("down", "j"), key.WithHelp("↓/j", "down")),
 	Issue:    key.NewBinding(key.WithKeys("i"), key.WithHelp("i", "issue")),
+	Install:  key.NewBinding(key.WithKeys("I"), key.WithHelp("I", "install into site")),
 	Renew:    key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "renew")),
 	RenewAll: key.NewBinding(key.WithKeys("A"), key.WithHelp("A", "renew all")),
 	Delete:   key.NewBinding(key.WithKeys("x"), key.WithHelp("x", "delete")),
@@ -39,6 +41,7 @@ type certsLoadedMsg struct {
 // certsDoneMsg reports a finished issue, renew or delete.
 type certsDoneMsg struct {
 	text string
+	info string // shown in a modal when set (what an install changed)
 	err  error
 }
 
@@ -52,6 +55,7 @@ type Certs struct {
 	loading bool
 	err     error
 	form    *ui.Form
+	install bool // the open form installs a lineage instead of issuing one
 }
 
 var _ ui.View = (*Certs)(nil)
@@ -163,7 +167,11 @@ func (v *Certs) Update(msg tea.Msg) (ui.View, tea.Cmd) {
 		if msg.err != nil {
 			return v, tea.Batch(ui.Err(msg.err), v.reload())
 		}
-		return v, tea.Batch(ui.Status(msg.text), v.reload())
+		cmds := []tea.Cmd{ui.Status(msg.text), v.reload()}
+		if msg.info != "" {
+			cmds = append(cmds, ui.Msg(ui.InfoMsg{Title: "Certificate installed", Text: msg.info}))
+		}
+		return v, tea.Batch(cmds...)
 	case tea.PasteMsg:
 		if v.form != nil {
 			v.form.Update(msg)
@@ -186,6 +194,8 @@ func (v *Certs) listKey(msg tea.KeyPressMsg) tea.Cmd {
 		v.grid.Move(1)
 	case key.Matches(msg, k.Issue):
 		return v.openIssue()
+	case key.Matches(msg, k.Install):
+		return v.openInstall()
 	case key.Matches(msg, k.Renew):
 		return v.renew(false)
 	case key.Matches(msg, k.RenewAll):
@@ -226,11 +236,64 @@ func (v *Certs) openIssue() tea.Cmd {
 	}
 	fields = append(fields,
 		ui.Choice("method", "Method", []string{certs.MethodNginx, certs.MethodWebroot}, v.ctx.App.Config.Certbot.Method),
+		ui.Toggle("noredirect", "No redirect", false, "do not add an http to https redirect"),
 		ui.Toggle("staging", "Staging", false, "use the test CA"),
 		ui.Toggle("dry", "Dry run", false, "test without saving a certificate"),
 	)
-	v.form = ui.NewForm("Issue a certificate", fields...)
+	v.form, v.install = ui.NewForm("Issue a certificate", fields...), false
 	return nil
+}
+
+// openInstall shows the install form: a site, the lineage to install (default: the selected one) and the redirect option.
+func (v *Certs) openInstall() tea.Cmd {
+	if len(v.sites) == 0 {
+		return ui.Status("There are no sites to install a certificate into.")
+	}
+	site, name := "", ""
+	if c := v.selected(); c != nil && !c.External {
+		name = c.Name
+		if len(c.Sites) > 0 {
+			site = c.Sites[0]
+		}
+		for _, d := range c.Domains { // not installed yet: a site named after one of its domains
+			if site == "" && slices.Contains(v.sites, d) {
+				site = d
+			}
+		}
+	}
+	v.form, v.install = ui.NewForm("Install a certificate into a site",
+		ui.Choice("site", "Site", v.sites, site),
+		ui.Text("cert", "Certificate", name, "lineage name, empty = the one covering the site"),
+		ui.Toggle("noredirect", "No redirect", false, "do not add an http to https redirect"),
+	), true
+	return nil
+}
+
+// installInto runs Install as a task and shows what it changed.
+func (v *Certs) installInto(req certs.InstallRequest) tea.Cmd {
+	a := v.ctx.App
+	var res *certs.InstallResult
+	return ui.Msg(ui.TaskMsg{
+		Title: "Installing a certificate into " + req.Site,
+		Run: func(ctx context.Context, sink progress.Sink) (err error) {
+			res, err = a.Certs.Install(ctx, req, sink)
+			return err
+		},
+		Done: func(err error) tea.Msg {
+			out := certsDoneMsg{err: err}
+			if res == nil {
+				return out
+			}
+			out.text = fmt.Sprintf("Installed %s into %s.", res.Cert, res.Site)
+			switch {
+			case !res.Changed:
+				out.text = fmt.Sprintf("%s already uses the certificate %s.", res.Site, res.Cert)
+			default:
+				out.info = strings.Join(res.Changes, "\n")
+			}
+			return out
+		},
+	})
 }
 
 // formKey handles the issue form.
@@ -244,12 +307,18 @@ func (v *Certs) formKey(msg tea.KeyPressMsg) tea.Cmd {
 			v.form.Err = problem
 			return nil
 		}
+		if v.install {
+			req := certs.InstallRequest{Site: v.form.Value("site"), CertName: strings.TrimSpace(v.form.Value("cert")), NoRedirect: v.form.On("noredirect")}
+			v.form = nil
+			return v.installInto(req)
+		}
 		req := certs.IssueRequest{
-			Site:    v.form.Value("site"),
-			Method:  v.form.Value("method"),
-			Email:   v.form.Value("email"),
-			Staging: v.form.On("staging"),
-			DryRun:  v.form.On("dry"),
+			Site:       v.form.Value("site"),
+			Method:     v.form.Value("method"),
+			Email:      v.form.Value("email"),
+			Staging:    v.form.On("staging"),
+			DryRun:     v.form.On("dry"),
+			NoRedirect: v.form.On("noredirect"),
 		}
 		v.form = nil
 		return v.issue(req)
@@ -364,13 +433,14 @@ func (v *Certs) Keys() []key.Binding {
 	if v.form != nil {
 		return nil
 	}
-	return []key.Binding{k.Issue, k.Renew, k.RenewAll, k.Delete, k.Refresh}
+	return []key.Binding{k.Issue, k.Install, k.Renew, k.RenewAll, k.Delete, k.Refresh}
 }
 
 // Commands implements ui.View.
 func (v *Certs) Commands() []ui.Command {
 	return []ui.Command{
 		{Title: "Certs: issue a certificate", Run: v.openIssue},
+		{Title: "Certs: install a certificate into a site", Run: v.openInstall},
 		{Title: "Certs: renew selected", Run: func() tea.Cmd { return v.renew(false) }},
 		{Title: "Certs: renew all", Run: func() tea.Cmd { return v.renew(true) }},
 		{Title: "Certs: delete selected", Run: v.remove},
