@@ -88,70 +88,159 @@ func inRoots(p string, roots []string) bool {
 	return false
 }
 
+// Anchor kinds: how a root directory is opened.
+const (
+	anchorFixed = iota // a DefaultRoots or readOnlyRoots family; root-owned symlinks to it are resolved
+	anchorHome         // a configured root below /home/$SUDO_USER; no symlink at any element
+	anchorLog          // a log directory below /var/log from a log pattern; no symlinks, owned by the web user
+)
+
+// webUsers are the accounts nginx runs as on the supported distros.
+var webUsers = []string{"www-data", "http", "nginx"}
+
 // policy holds the roots one executor accepts.
 type policy struct {
-	writeRoots []string // anchors for changes: DefaultRoots + configured roots in the home family + log roots
-	readRoots  []string // writeRoots + readOnlyRoots
-	families   []string // DefaultRoots, the home family and readOnlyRoots, plus their symlink-resolved forms
+	writeRoots   map[string]int // anchor → kind, for changes
+	readRoots    map[string]int // anchor → kind, for the helper's reads
+	logTemplates []string       // log dirs with a {domain} element, e.g. /var/log/sites/{domain}
+	home         string         // /home/$SUDO_USER, or ""
+	writeReal    []string       // where a fixed write anchor may resolve to: DefaultRoots and their resolved forms
+	readReal     []string       // the same for reads, plus readOnlyRoots
+	webUIDs      []int          // uids of webUsers that exist
 }
 
 // newPolicy builds the roots. sudoUser is the invoking user (from sudo's own
-// SUDO_USER, never from the request); their home is a family. roots and
-// logPatterns come from the caller's config and are only accepted inside a family.
+// SUDO_USER, never from the request); configured roots below their home
+// become write roots. logPatterns may add log directories below /var/log
+// (see logRoot). Everything else in roots is already covered or ignored.
 func newPolicy(roots, logPatterns []string, sudoUser string) *policy {
-	pol := &policy{writeRoots: slices.Clone(DefaultRoots)}
-	home := ""
-	if sudoUser != "root" && userName.MatchString(sudoUser) {
-		home = "/home/" + sudoUser
+	pol := &policy{writeRoots: map[string]int{}, readRoots: map[string]int{}}
+	for _, r := range DefaultRoots {
+		pol.writeRoots[r] = anchorFixed
 	}
-	addRoot := func(r string) {
-		if checkPathSyntax(r) != nil || checkDotfiles(r) != nil || inRoots(r, neverWritable) || inRoots(r, pol.writeRoots) {
-			return
-		}
-		if home != "" && within(r, home) && r != home {
-			pol.writeRoots = append(pol.writeRoots, r)
+	if sudoUser != "root" && userName.MatchString(sudoUser) {
+		pol.home = "/home/" + sudoUser
+	}
+	for _, name := range webUsers {
+		if uid, err := lookupUID(name, -1); err == nil && uid > 0 {
+			pol.webUIDs = append(pol.webUIDs, uid)
 		}
 	}
 	for _, r := range roots {
-		addRoot(r)
-	}
-	// Log patterns with a {domain} element may add a directory below /var/log
-	// (e.g. /var/log/sites/{domain}/access.log → /var/log/sites).
-	for _, p := range logPatterns {
-		if !strings.Contains(p, "{domain}") {
+		if checkPathSyntax(r) != nil || checkDotfiles(r) != nil || pol.home == "" {
 			continue
 		}
-		for _, r := range RootsFromPatterns(p) {
-			if within(r, "/var/log") && strings.Count(r, "/") >= 3 && checkDotfiles(r) == nil && !inRoots(r, pol.writeRoots) {
-				pol.writeRoots = append(pol.writeRoots, r)
-			}
-			addRoot(r)
+		if within(r, pol.home) && r != pol.home {
+			pol.writeRoots[r] = anchorHome
 		}
 	}
-	pol.readRoots = append(slices.Clone(pol.writeRoots), readOnlyRoots...)
-
-	fams := append(slices.Clone(DefaultRoots), readOnlyRoots...)
-	if home != "" {
-		fams = append(fams, home)
+	for _, p := range logPatterns {
+		pol.addLogPattern(p)
 	}
-	for _, f := range slices.Clone(fams) {
-		if real, err := filepath.EvalSymlinks(f); err == nil && real != f {
-			fams = append(fams, real)
+	for r, kind := range pol.writeRoots {
+		if kind != anchorLog {
+			pol.readRoots[r] = kind
 		}
 	}
-	pol.families = fams
+	for _, r := range readOnlyRoots {
+		pol.readRoots[r] = anchorFixed
+	}
+	pol.writeReal = withResolved(DefaultRoots)
+	pol.readReal = withResolved(append(slices.Clone(DefaultRoots), readOnlyRoots...))
 	return pol
 }
 
-// anchor returns the deepest root containing p.
-func anchor(p string, roots []string) string {
-	best := ""
+// withResolved adds the symlink-resolved form of each root (e.g. /var/www → /data/www).
+func withResolved(roots []string) []string {
+	out := slices.Clone(roots)
 	for _, r := range roots {
-		if within(p, r) && len(r) > len(best) {
-			best = r
+		if real, err := filepath.EvalSymlinks(r); err == nil && real != r {
+			out = append(out, real)
 		}
 	}
-	return best
+	return out
+}
+
+// addLogPattern accepts a log path pattern with a {domain} element. Its
+// directory is either inside /var/log/nginx (already managed), a per-site
+// template like /var/log/sites/{domain} (each concrete dir must be missing
+// or owned by the web user when used), or a fixed dir below /var/log that
+// does not exist yet or is owned by the web user. A root-owned dir such as
+// /var/log/audit never qualifies.
+func (pol *policy) addLogPattern(p string) {
+	if !strings.Contains(p, "{domain}") || checkPathSyntax(p) != nil || checkDotfiles(p) != nil {
+		return
+	}
+	dir := filepath.Dir(p)
+	if !within(dir, "/var/log") || dir == "/var/log" || within(dir, "/var/log/nginx") {
+		return
+	}
+	if strings.Contains(dir, "{") {
+		pol.logTemplates = append(pol.logTemplates, dir)
+		return
+	}
+	if fi, err := os.Lstat(dir); err == nil && !pol.webOwned(fi) {
+		return
+	}
+	pol.writeRoots[dir] = anchorLog
+}
+
+// webOwned reports whether fi is a real directory owned by the web user.
+func (pol *policy) webOwned(fi fs.FileInfo) bool {
+	uid, _ := history.Owner(fi)
+	return fi.IsDir() && fi.Mode()&fs.ModeSymlink == 0 && slices.Contains(pol.webUIDs, uid)
+}
+
+// templateAnchor returns the concrete per-site log dir for p when p lies
+// below a log template, e.g. /var/log/sites/a.com for /var/log/sites/a.com/access.log.
+func (pol *policy) templateAnchor(p string) string {
+	parts := strings.Split(p, "/")
+	for _, t := range pol.logTemplates {
+		tparts := strings.Split(t, "/")
+		if len(parts) < len(tparts) {
+			continue
+		}
+		ok := true
+		for i, tp := range tparts {
+			if !strings.Contains(tp, "{domain}") {
+				ok = tp == parts[i]
+			} else {
+				pre, suf, _ := strings.Cut(tp, "{domain}")
+				dom := strings.TrimSuffix(strings.TrimPrefix(parts[i], pre), suf)
+				ok = strings.HasPrefix(parts[i], pre) && strings.HasSuffix(parts[i], suf) && domainName.MatchString(dom)
+			}
+			if !ok {
+				break
+			}
+		}
+		if ok {
+			return strings.Join(parts[:len(tparts)], "/")
+		}
+	}
+	return ""
+}
+
+// domainName is what a {domain} element may expand to.
+var domainName = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]*$`)
+
+// anchor returns the deepest root containing p and its kind ("" when none).
+func (pol *policy) anchor(p string, write bool) (string, int) {
+	roots := pol.readRoots
+	if write {
+		roots = pol.writeRoots
+	}
+	best, kind := "", 0
+	for r, k := range roots {
+		if within(p, r) && len(r) > len(best) {
+			best, kind = r, k
+		}
+	}
+	if write {
+		if t := pol.templateAnchor(p); t != "" && len(t) > len(best) {
+			best, kind = t, anchorLog
+		}
+	}
+	return best, kind
 }
 
 // outside is the error for a path outside the managed directories.
@@ -169,7 +258,7 @@ func (pol *policy) checkWrite(p string) error {
 	if err := checkDotfiles(p); err != nil {
 		return err
 	}
-	if inRoots(p, neverWritable) || anchor(p, pol.writeRoots) == "" {
+	if a, _ := pol.anchor(p, true); inRoots(p, neverWritable) || a == "" {
 		return outside(p)
 	}
 	return nil
@@ -183,66 +272,113 @@ func (pol *policy) checkRead(p string) error {
 	if err := checkDotfiles(p); err != nil {
 		return err
 	}
-	if inRoots(p, neverWritable) || anchor(p, pol.readRoots) == "" {
+	if a, _ := pol.anchor(p, false); inRoots(p, neverWritable) || a == "" {
 		return apperr.New(apperr.General, "Refusing to read %s as root: it is outside the directories webman manages.", p).
 			WithHint("Read it yourself with sudo if you need it.")
 	}
 	return nil
 }
 
-// open checks p and returns the os.Root of its anchor plus p relative to it.
-// For writes a missing anchor is created when its nearest existing ancestor
-// is root-owned and not writable by others.
-func (pol *policy) open(p string, write bool) (*os.Root, string, error) {
-	roots := pol.readRoots
+// open checks p and returns a Loc for it: its anchor is opened (see
+// openAnchor), then everything below it is resolved without following any
+// symlink. create makes missing anchors and parent directories (writes only).
+// A missing path without create returns an error matching fs.ErrNotExist.
+func (pol *policy) open(p string, write, create bool) (*history.Loc, error) {
 	check := pol.checkRead
 	if write {
-		roots, check = pol.writeRoots, pol.checkWrite
+		check = pol.checkWrite
 	}
 	if err := check(p); err != nil {
-		return nil, "", err
+		return nil, err
 	}
-	a := anchor(p, roots)
-	root, err := pol.openAnchor(a, write)
+	a, kind := pol.anchor(p, write)
+	base, real, err := pol.openAnchor(a, kind, write, create && write)
 	if err != nil {
-		return nil, "", err
+		return nil, err
+	}
+	defer base.Close()
+	if p == a {
+		// The anchor itself (snapshots, mkdir, chown): open its parent, then name it.
+		parentPath := filepath.Dir(real)
+		parent, err := openDirNoFollow(parentPath)
+		if err != nil {
+			return nil, err
+		}
+		defer parent.Close()
+		return history.NewLoc(parent, parentPath, filepath.Base(real), false)
 	}
 	rel, err := filepath.Rel(a, p)
 	if err != nil {
-		_ = root.Close()
-		return nil, "", err
+		return nil, err
 	}
-	return root, rel, nil
+	return history.NewLoc(base, real, rel, create && write)
 }
 
 // resolver adapts open to history.Resolver (snapshots, restores and diffs
 // use the write policy).
 func (pol *policy) resolver() history.Resolver {
-	return func(p string) (*os.Root, string, error) { return pol.open(p, true) }
+	return func(p string, create bool) (*history.Loc, error) { return pol.open(p, true, create) }
 }
 
-// openAnchor opens a root directory: its symlinks are resolved once, the
-// result must still lie in a family, and the resolved path is then opened
-// element by element with O_NOFOLLOW, so a swap in between fails instead of escaping.
-func (pol *policy) openAnchor(a string, create bool) (*os.Root, error) {
-	real, err := filepath.EvalSymlinks(a)
-	if errors.Is(err, fs.ErrNotExist) && create {
-		if err = createAnchor(a); err == nil {
-			real, err = filepath.EvalSymlinks(a)
+// openAnchor opens a root directory and returns it with its real path.
+//   - fixed: root-owned symlinks are resolved once; the result must lie in a
+//     DefaultRoots family (for writes; read-only families count for reads).
+//   - home: opened as written, no symlink at any element, inside /home/$SUDO_USER.
+//   - log: opened as written, no symlinks, and it must be owned by the web
+//     user; a missing one is created owned by the web user.
+//
+// The real path is then opened element by element with O_NOFOLLOW, so a swap
+// in between fails instead of escaping.
+func (pol *policy) openAnchor(a string, kind int, write, create bool) (*os.File, string, error) {
+	real := a
+	switch kind {
+	case anchorFixed:
+		r, err := filepath.EvalSymlinks(a)
+		if errors.Is(err, fs.ErrNotExist) && create {
+			if err = createAnchor(a, -1, -1); err == nil {
+				r, err = filepath.EvalSymlinks(a)
+			}
+		}
+		if err != nil {
+			return nil, "", err
+		}
+		allowed := pol.readReal
+		if write {
+			allowed = pol.writeReal
+		}
+		if !inRoots(r, allowed) || inRoots(r, neverWritable) {
+			return nil, "", apperr.BadArg("Refusing %s: it resolves to %s, outside the directories webman may change.", a, r)
+		}
+		real = r
+	case anchorHome:
+		if pol.home == "" || !within(a, pol.home) {
+			return nil, "", outside(a)
+		}
+	case anchorLog:
+		fi, err := os.Lstat(a)
+		if errors.Is(err, fs.ErrNotExist) && create && len(pol.webUIDs) > 0 {
+			err = createAnchor(a, pol.webUIDs[0], -1)
+			if err == nil {
+				fi, err = os.Lstat(a)
+			}
+		}
+		if err != nil {
+			return nil, "", err
+		}
+		if !pol.webOwned(fi) {
+			return nil, "", apperr.BadArg("Refusing %s: a log directory below /var/log must be owned by the web server user (%s).", a, strings.Join(webUsers, ", "))
 		}
 	}
+	f, err := openDirNoFollow(real)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	if !inRoots(real, pol.families) || inRoots(real, neverWritable) {
-		return nil, apperr.BadArg("Refusing %s: it resolves to %s, outside the directories webman manages.", a, real)
-	}
-	return openDirNoFollow(real)
+	return f, real, nil
 }
 
-// createAnchor creates a missing root directory (root:root 0755) when its
-// nearest existing ancestor is trusted.
-func createAnchor(a string) error {
+// createAnchor creates a missing root directory (0755) when its nearest
+// existing ancestor is trusted, owned by uid/gid (-1 = root).
+func createAnchor(a string, uid, gid int) error {
 	parent := filepath.Dir(a)
 	for {
 		if _, err := os.Lstat(parent); err == nil {
@@ -253,29 +389,24 @@ func createAnchor(a string) error {
 	if err := trustedFile(parent); err != nil {
 		return apperr.Failed("Cannot create %s: %v.", a, err).WithHint("Create %s yourself first.", a)
 	}
-	return os.MkdirAll(a, 0o755)
+	if err := os.MkdirAll(a, 0o755); err != nil {
+		return err
+	}
+	if uid >= 0 {
+		return os.Lchown(a, uid, gid)
+	}
+	return nil
 }
 
 // openDirNoFollow opens an absolute directory path without following any
-// symlink on the way and returns it as an os.Root.
-func openDirNoFollow(dir string) (*os.Root, error) {
-	fd, err := syscall.Open("/", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+// symlink on the way.
+func openDirNoFollow(dir string) (*os.File, error) {
+	base, err := os.Open("/")
 	if err != nil {
 		return nil, err
 	}
-	for _, part := range strings.Split(strings.TrimPrefix(dir, "/"), "/") {
-		if part == "" {
-			continue
-		}
-		next, err := syscall.Openat(fd, part, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
-		_ = syscall.Close(fd)
-		if err != nil {
-			return nil, &fs.PathError{Op: "open", Path: dir, Err: err}
-		}
-		fd = next
-	}
-	defer syscall.Close(fd)
-	return os.OpenRoot(fmt.Sprintf("/proc/self/fd/%d", fd))
+	defer base.Close()
+	return history.OpenDirBeneath(base, "/", strings.TrimPrefix(dir, "/"), false)
 }
 
 // checkMode refuses modes that could create a privilege escalation: no

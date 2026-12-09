@@ -1,9 +1,11 @@
 package priv
 
 import (
+	"os"
 	"slices"
 	"testing"
 
+	"github.com/LucasionGS/webman/internal/history"
 	"github.com/LucasionGS/webman/internal/system"
 )
 
@@ -128,5 +130,61 @@ func TestRootsFromPatterns(t *testing.T) {
 	want := []string{"/etc/nginx", "/var/www", "/var/log/nginx", "/srv"}
 	if !slices.Equal(got, want) {
 		t.Errorf("RootsFromPatterns = %v, want %v", got, want)
+	}
+}
+
+func TestNoSymlinkResolution(t *testing.T) {
+	dir := t.TempDir()
+	real := dir + "/real/sub"
+	if err := os.MkdirAll(real, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(dir+"/real", dir+"/link"); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := openDirNoFollow(real); err != nil {
+		t.Fatalf("plain dir refused: %v", err)
+	} else {
+		_ = f.Close()
+	}
+	// An anchor (e.g. a home root) with a symlink element is refused.
+	if _, err := openDirNoFollow(dir + "/link/sub"); err == nil {
+		t.Error("a symlink element in an anchor must be refused")
+	}
+	// Below an anchor: both openat2 and the O_NOFOLLOW walk (create) refuse an in-root symlink.
+	base, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer base.Close()
+	for _, create := range []bool{false, true} {
+		if _, err := history.NewLoc(base, dir, "link/sub/file", create); err == nil {
+			t.Errorf("NewLoc through an in-root symlink (create=%v) must be refused", create)
+		}
+		loc, err := history.NewLoc(base, dir, "real/sub/file", create)
+		if err != nil {
+			t.Errorf("NewLoc on a plain path (create=%v): %v", create, err)
+		} else {
+			_ = loc.Close()
+		}
+	}
+}
+
+func TestWriteFamilies(t *testing.T) {
+	pol := newPolicy(nil, nil, "ion")
+	for _, r := range pol.writeReal {
+		if within(r, "/etc/letsencrypt") {
+			t.Errorf("write anchors may resolve into the read-only root %s", r)
+		}
+	}
+	if !inRoots("/etc/letsencrypt/renewal-hooks/x", pol.readReal) || inRoots("/etc/letsencrypt/renewal-hooks/x", pol.writeReal) {
+		t.Error("/etc/letsencrypt must be readable but never a write target")
+	}
+	pol = newPolicy(nil, []string{"/var/log/sites/{domain}/access.log", "/var/log/proc/{domain}.log"}, "")
+	if a, kind := pol.anchor("/var/log/sites/a.com/access.log", true); a != "/var/log/sites/a.com" || kind != anchorLog {
+		t.Errorf("template anchor = %q (%d)", a, kind)
+	}
+	if a, _ := pol.anchor("/var/log/sites/../x", true); a != "" {
+		t.Errorf("unclean path anchored at %q", a)
 	}
 }

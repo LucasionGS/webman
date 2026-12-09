@@ -222,12 +222,29 @@ func (n *Nginx) RemoveSite(ctx context.Context, name string, opts webserver.Remo
 	return n.finish(ctx, tx)
 }
 
+// LogRemovals lists the log files and directories RemoveSite deletes for a
+// site (without KeepLogs). Logs are not config, so they are removed without a history snapshot.
+func (n *Nginx) LogRemovals(ctx context.Context, name string) ([]string, error) {
+	e, err := n.find(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	tx := priv.NewTransaction("site.remove", "")
+	n.removeLogOps(ctx, tx, e)
+	paths := []string{}
+	for _, op := range tx.Ops {
+		paths = append(paths, op.Path)
+	}
+	return paths, nil
+}
+
 // removeLogOps adds ops deleting the site's own logs. A whole directory is
 // removed only when it is the per-site log dir of the configured log pattern
 // (the pattern's `{domain}` directory, e.g. /var/www/log/{domain}/) and it
 // neither contains, equals nor lies inside the site's root. Every other log
 // that belongs to the site (its path contains the site name) is removed as an
 // individual file together with its rotated copies. Shared logs are never touched.
+// Every removal is marked SkipSnapshot: logs are not config and can be many gigabytes.
 func (n *Nginx) removeLogOps(ctx context.Context, tx *priv.Transaction, e *siteEntry) {
 	name := e.file.Name
 	roots := []string{e.site.Root, n.cfg.SiteRoot(name)}
@@ -244,11 +261,12 @@ func (n *Nginx) removeLogOps(ctx context.Context, tx *priv.Transaction, e *siteE
 		if siteLogDirs[dir] && !overlapsAny(dir, roots) {
 			if !removed[dir] && n.exists(ctx, dir) {
 				tx.Remove(dir, true)
+				tx.Ops[len(tx.Ops)-1].SkipSnapshot = true
 				removed[dir] = true
 			}
 			continue
 		}
-		if !strings.Contains(path, name) {
+		if !pathBelongsTo(path, name) {
 			continue
 		}
 		candidates := []string{path}
@@ -258,10 +276,25 @@ func (n *Nginx) removeLogOps(ctx context.Context, tx *priv.Transaction, e *siteE
 		for _, c := range candidates {
 			if !removed[c] && !removed[filepath.Dir(c)] && n.exists(ctx, c) {
 				tx.Remove(c, false)
+				tx.Ops[len(tx.Ops)-1].SkipSnapshot = true
 				removed[c] = true
 			}
 		}
 	}
+}
+
+// pathBelongsTo reports whether a log path is named after the site: some path
+// element is the site name, or starts with it followed by `.`, `-` or `_`
+// (example.com.access.log). A mere substring does not count, so site a.com
+// never claims data.com.access.log.
+func pathBelongsTo(path, name string) bool {
+	for _, element := range strings.Split(path, "/") {
+		rest, ok := strings.CutPrefix(element, name)
+		if ok && (rest == "" || strings.ContainsRune(".-_", rune(rest[0]))) {
+			return true
+		}
+	}
+	return false
 }
 
 // perSiteLogDirs returns the directories the configured log patterns give this

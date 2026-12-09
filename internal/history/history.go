@@ -53,6 +53,9 @@ type Entry struct {
 	// Partial is true when the transaction ran with NoSnapshot: the contents of
 	// directories it removed recursively were not saved and can't be restored.
 	Partial bool `json:"partial,omitempty"`
+
+	// Notes are remarks from applying or restoring, e.g. paths a rollback left alone.
+	Notes []string `json:"notes,omitempty"`
 }
 
 // File kinds for FileSnapshot.Kind.
@@ -74,6 +77,9 @@ type FileSnapshot struct {
 	Size   int64  `json:"size"`
 	SHA256 string `json:"sha256,omitempty"` // of the content (KindFile)
 	Stored string `json:"stored,omitempty"` // relative path of the saved content inside the entry dir, e.g. "files/0"
+	// Skipped is true when the content was deliberately not saved
+	// (Op.SkipSnapshot, e.g. logs); restores and rollbacks leave the path alone.
+	Skipped bool `json:"skipped,omitempty"`
 }
 
 // Detail is an entry plus per-file before/after content for diffs.

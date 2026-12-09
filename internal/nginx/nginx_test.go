@@ -197,6 +197,11 @@ func TestRemoveLogOps(t *testing.T) {
 		AccessLogs: []webserver.LogRef{{Path: "/var/www/example.com/access.log"}},
 		ErrorLogs:  []webserver.LogRef{{Path: "/var/log/nginx/access.log"}},
 	}})
+	for _, op := range tx.Ops {
+		if !op.SkipSnapshot {
+			t.Errorf("log removal must skip the snapshot: %+v", op)
+		}
+	}
 	got := removedPaths(tx)
 	if recursive, ok := got["/var/www/example.com/access.log"]; !ok || recursive {
 		t.Errorf("want only the log file removed, got %v", got)
@@ -249,6 +254,26 @@ func TestDirLayoutConflict(t *testing.T) {
 	for name, call := range map[string]func(context.Context, string) (*priv.Result, error){"enable": n.EnableSite, "disable": n.DisableSite} {
 		if _, err := call(context.Background(), "a.com"); apperr.CodeOf(err) != apperr.BadArgs {
 			t.Errorf("%s on a conflicting pair: want exit 2, got %v", name, err)
+		}
+	}
+}
+
+func TestPathBelongsTo(t *testing.T) {
+	cases := []struct {
+		path, name string
+		want       bool
+	}{
+		{"/var/log/nginx/a.com.access.log", "a.com", true},
+		{"/var/log/nginx/a.com-error.log", "a.com", true},
+		{"/var/log/a.com/access.log", "a.com", true},
+		{"/var/log/nginx/data.com.access.log", "a.com", false},
+		{"/var/log/nginx/xa.com.access.log", "a.com", false},
+		{"/var/log/nginx/a.community.log", "a.com", false},
+		{"/var/log/nginx/access.log", "a.com", false},
+	}
+	for _, c := range cases {
+		if got := pathBelongsTo(c.path, c.name); got != c.want {
+			t.Errorf("pathBelongsTo(%q, %q) = %v, want %v", c.path, c.name, got, c.want)
 		}
 	}
 }

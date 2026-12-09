@@ -43,6 +43,10 @@ type Op struct {
 	Owner     string      `json:"owner,omitempty"`     // "" = keep the existing owner (root when new)
 	Group     string      `json:"group,omitempty"`     // "" = keep the existing group (root when new)
 	Recursive bool        `json:"recursive,omitempty"` // OpRemove of a directory
+	// SkipSnapshot records Path without saving its content (e.g. removing a
+	// log file). It is still policy-checked; a failed validation or a rollback
+	// leaves it alone with a note in the entry.
+	SkipSnapshot bool `json:"skip_snapshot,omitempty"`
 }
 
 // Command is an allowlisted privileged command. Name must be a key of

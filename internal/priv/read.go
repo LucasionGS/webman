@@ -229,14 +229,14 @@ func inode(fi fs.FileInfo) uint64 {
 }
 
 // openRegular opens a regular file for reading through the read policy
-// (anchor os.Root, final element not a symlink).
+// (no symlink at any element, including the last).
 func (pol *policy) openRegular(path string) (*os.File, error) {
-	root, rel, err := pol.open(path, false)
+	loc, err := pol.open(path, false, false)
 	if err != nil {
 		return nil, err
 	}
-	defer root.Close()
-	f, err := history.OpenNoFollow(root, rel)
+	defer loc.Close()
+	f, err := loc.Open()
 	if err != nil {
 		return nil, err
 	}
@@ -249,40 +249,40 @@ func (pol *policy) openRegular(path string) (*os.File, error) {
 
 // lstatRooted lstat()s a path through the read policy.
 func (pol *policy) lstatRooted(path string) (fs.FileInfo, error) {
-	root, rel, err := pol.open(path, false)
+	loc, err := pol.open(path, false, false)
 	if err != nil {
 		return nil, err
 	}
-	defer root.Close()
-	return root.Lstat(rel)
+	defer loc.Close()
+	return loc.Lstat()
 }
 
 // statRooted returns FileInfo for a path through the read policy.
 func (pol *policy) statRooted(path string) (*FileInfo, error) {
-	root, rel, err := pol.open(path, false)
+	loc, err := pol.open(path, false, false)
 	if err != nil {
 		return nil, err
 	}
-	defer root.Close()
-	fi, err := root.Lstat(rel)
+	defer loc.Close()
+	fi, err := loc.Lstat()
 	if err != nil {
 		return nil, err
 	}
 	info := toFileInfo(path, fi)
 	if fi.Mode()&fs.ModeSymlink != 0 {
-		info.Link, _ = root.Readlink(rel)
+		info.Link, _ = loc.Readlink()
 	}
 	return &info, nil
 }
 
 // readDirRooted lists a directory through the read policy.
 func (pol *policy) readDirRooted(path string) ([]FileInfo, error) {
-	root, rel, err := pol.open(path, false)
+	loc, err := pol.open(path, false, false)
 	if err != nil {
 		return nil, err
 	}
-	defer root.Close()
-	d, err := history.OpenNoFollow(root, rel)
+	d, err := loc.Open()
+	_ = loc.Close()
 	if err != nil {
 		return nil, err
 	}
@@ -296,15 +296,9 @@ func (pol *policy) readDirRooted(path string) ([]FileInfo, error) {
 		if checkDotfiles(e.Name()) != nil {
 			continue
 		}
-		fi, err := root.Lstat(filepath.Join(rel, e.Name()))
-		if err != nil {
-			continue
+		if info, err := pol.statRooted(filepath.Join(path, e.Name())); err == nil {
+			out = append(out, *info)
 		}
-		info := toFileInfo(filepath.Join(path, e.Name()), fi)
-		if fi.Mode()&fs.ModeSymlink != 0 {
-			info.Link, _ = root.Readlink(filepath.Join(rel, e.Name()))
-		}
-		out = append(out, info)
 	}
 	return out, nil
 }

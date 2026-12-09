@@ -51,22 +51,30 @@ func NewStore(dir string, keep int) *Store {
 	return &Store{Dir: dir, Keep: keep}
 }
 
-// resolve opens the root for path.
-func (s *Store) resolve(path string) (*os.Root, string, error) {
+// resolve opens the Loc for path.
+func (s *Store) resolve(path string, create bool) (*Loc, error) {
 	if s.Resolve != nil {
-		return s.Resolve(path)
+		return s.Resolve(path, create)
 	}
-	return WholeFS(path)
+	return WholeFS(path, create)
 }
 
 // Recorder snapshots paths for one transaction. Use Begin → Add (every path
 // the transaction touches, before touching it) → Finish.
 type Recorder struct {
-	store *Store
-	entry *Entry
-	dir   string
-	seen  map[string]bool
+	store  *Store
+	entry  *Entry
+	dir    string
+	seen   map[string]bool
+	budget int64 // bytes left for content copies; < 0 = unlimited
 }
+
+// ErrBudget means a snapshot copy exceeded the remaining snapshot budget
+// (for example a file that grew after the size check).
+var ErrBudget = errors.New("the snapshot is larger than the configured limit")
+
+// SetBudget limits the total bytes Add may copy from now on; < 0 = unlimited.
+func (r *Recorder) SetBudget(n int64) { r.budget = n }
 
 // checkDir validates Dir: absolute, clean, and (when it exists) private to root.
 func (s *Store) checkDir() (exists bool, err error) {
@@ -144,9 +152,10 @@ func (s *Store) Begin(op, summary, user string, validate, post [][]string) (*Rec
 		return nil, apperr.Wrap(apperr.General, err, "Could not create history entry %s.", id)
 	}
 	r := &Recorder{
-		store: s,
-		dir:   dir,
-		seen:  map[string]bool{},
+		store:  s,
+		dir:    dir,
+		seen:   map[string]bool{},
+		budget: -1,
 		entry: &Entry{
 			ID: id, Time: now, Op: op, Summary: summary, User: user,
 			Files: []FileSnapshot{}, Validate: validate, Post: post,
@@ -160,37 +169,56 @@ func (s *Store) Begin(op, summary, user string, validate, post [][]string) (*Rec
 
 // Add snapshots one path (lstat: kind, mode, uid/gid, symlink target, content copy). Adding the same path twice is a no-op.
 func (r *Recorder) Add(path string) error {
+	return r.add(path, false)
+}
+
+// AddSkipped records one path without copying its content (Op.SkipSnapshot,
+// e.g. a log file). Restores and rollbacks leave such a path alone.
+func (r *Recorder) AddSkipped(path string) error {
+	return r.add(path, true)
+}
+
+// add records path, copying regular file content unless skip is set.
+func (r *Recorder) add(path string, skip bool) error {
 	if r.seen[path] {
 		return nil
 	}
-	root, rel, err := r.store.resolve(path)
-	if err != nil {
-		return err
+	snap := FileSnapshot{Path: path, Skipped: skip}
+	loc, err := r.store.resolve(path, false)
+	var fi fs.FileInfo
+	if err == nil {
+		defer loc.Close()
+		fi, err = loc.Lstat()
 	}
-	defer root.Close()
-	snap := FileSnapshot{Path: path}
-	fi, err := root.Lstat(rel)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		snap.Kind = KindMissing
 	case err != nil:
-		return apperr.Wrap(apperr.General, err, "Could not snapshot %s.", path)
+		return apperr.Wrap(apperr.General, err, "Could not snapshot %s.", path).WithDetail(err.Error())
 	default:
 		snap.Mode = UnixMode(fi.Mode())
 		snap.UID, snap.GID = Owner(fi)
+		snap.Size = fi.Size()
 		switch {
 		case fi.Mode()&fs.ModeSymlink != 0:
 			snap.Kind = KindSymlink
-			if snap.Target, err = root.Readlink(rel); err != nil {
-				return apperr.Wrap(apperr.General, err, "Could not snapshot %s.", path)
+			if snap.Target, err = loc.Readlink(); err != nil {
+				return apperr.Wrap(apperr.General, err, "Could not snapshot %s.", path).WithDetail(err.Error())
 			}
 		case fi.IsDir():
 			snap.Kind = KindDir
 		case fi.Mode().IsRegular():
 			snap.Kind = KindFile
+			if skip {
+				break
+			}
 			snap.Stored = "files/" + strconv.Itoa(len(r.entry.Files))
-			if snap.Size, snap.SHA256, err = copyContent(root, rel, filepath.Join(r.dir, snap.Stored)); err != nil {
-				return apperr.Wrap(apperr.General, err, "Could not snapshot %s.", path)
+			if snap.Size, snap.SHA256, err = r.copyContent(loc, filepath.Join(r.dir, snap.Stored)); err != nil {
+				if errors.Is(err, ErrBudget) {
+					return apperr.Wrap(apperr.BadArgs, err, "Snapshotting %s would exceed the snapshot limit.", path).
+						WithHint("The file grew since the size check. Retry, or skip the snapshot (--no-snapshot) if it can't be rolled back anyway.")
+				}
+				return apperr.Wrap(apperr.General, err, "Could not snapshot %s.", path).WithDetail(err.Error())
 			}
 		default:
 			return apperr.Failed("%s is a special file (%s); webman only changes regular files, symlinks and directories.", path, fi.Mode().Type())
@@ -210,9 +238,10 @@ func (r *Recorder) Discard() error {
 	return os.RemoveAll(r.dir)
 }
 
-// copyContent copies a regular file into the store (0600) and returns its size and SHA-256.
-func copyContent(root *os.Root, rel, dst string) (int64, string, error) {
-	in, err := OpenNoFollow(root, rel)
+// copyContent copies a regular file into the store (0600) within the
+// remaining budget and returns its size and SHA-256.
+func (r *Recorder) copyContent(loc *Loc, dst string) (int64, string, error) {
+	in, err := loc.Open()
 	if err != nil {
 		return 0, "", err
 	}
@@ -222,7 +251,21 @@ func copyContent(root *os.Root, rel, dst string) (int64, string, error) {
 		return 0, "", err
 	}
 	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(out, h), in)
+	var n int64
+	if r.budget >= 0 {
+		n, err = io.CopyN(io.MultiWriter(out, h), in, r.budget+1)
+		if err == io.EOF {
+			err = nil
+		}
+		if err == nil && n > r.budget {
+			err = ErrBudget
+		}
+		if err == nil {
+			r.budget -= n
+		}
+	} else {
+		n, err = io.Copy(io.MultiWriter(out, h), in)
+	}
 	if err == nil {
 		err = out.Sync()
 	}
@@ -286,12 +329,19 @@ func (r *Recorder) Restore() error {
 //     their children exist, so no other account owns a directory while
 //     root is still writing into it.
 //
-// It keeps going after an error and returns all errors joined.
+// Paths recorded without content (AddSkipped) are left alone, with a note
+// added to this recorder's entry. It keeps going after an error and returns
+// all errors joined.
 func (r *Recorder) RestoreFrom(files []FileSnapshot, read func(i int) ([]byte, error)) error {
 	var errs []error
+	for _, f := range files {
+		if f.Skipped {
+			r.entry.Notes = append(r.entry.Notes, fmt.Sprintf("Left %s alone: it was not snapshotted.", f.Path))
+		}
+	}
 	for i := len(files) - 1; i >= 0; i-- {
 		f := files[i]
-		if f.Kind != KindMissing {
+		if f.Kind != KindMissing || f.Skipped {
 			continue
 		}
 		if err := r.removeMissing(f.Path); err != nil {
@@ -300,6 +350,9 @@ func (r *Recorder) RestoreFrom(files []FileSnapshot, read func(i int) ([]byte, e
 	}
 	var dirs []FileSnapshot
 	for i, f := range files {
+		if f.Skipped {
+			continue
+		}
 		if f.Kind == KindDir {
 			dirs = append(dirs, f)
 		}
@@ -311,10 +364,10 @@ func (r *Recorder) RestoreFrom(files []FileSnapshot, read func(i int) ([]byte, e
 		return strings.Count(dirs[i].Path, "/") > strings.Count(dirs[j].Path, "/")
 	})
 	for _, f := range dirs {
-		root, rel, err := r.store.resolve(f.Path)
+		loc, err := r.store.resolve(f.Path, false)
 		if err == nil {
-			err = SetMetaAt(root, rel, f.Mode, f.UID, f.GID)
-			_ = root.Close()
+			err = loc.SetMeta(f.Mode, f.UID, f.GID)
+			_ = loc.Close()
 		}
 		if err != nil {
 			errs = append(errs, fmt.Errorf("restore %s: %w", f.Path, err))
@@ -325,19 +378,22 @@ func (r *Recorder) RestoreFrom(files []FileSnapshot, read func(i int) ([]byte, e
 
 // removeMissing removes a path that did not exist in the snapshot.
 func (r *Recorder) removeMissing(path string) error {
-	root, rel, err := r.store.resolve(path)
-	if err != nil {
-		return err
-	}
-	defer root.Close()
-	fi, err := root.Lstat(rel)
+	loc, err := r.store.resolve(path, false)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	err = root.Remove(rel)
+	defer loc.Close()
+	fi, err := loc.Lstat()
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	err = loc.Remove()
 	if err != nil && fi.IsDir() && (errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST)) {
 		return nil // holds files the transaction did not create; leave it
 	}
@@ -349,70 +405,63 @@ func (r *Recorder) restoreOne(f FileSnapshot, i int, read func(i int) ([]byte, e
 	if f.Kind == KindMissing {
 		return nil
 	}
-	root, rel, err := r.store.resolve(f.Path)
+	loc, err := r.store.resolve(f.Path, true)
 	if err != nil {
 		return err
 	}
-	defer root.Close()
-	cur, err := root.Lstat(rel)
+	defer loc.Close()
+	cur, err := loc.Lstat()
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 	exists := err == nil
-	parent := filepath.Dir(rel)
 	switch f.Kind {
 	case KindDir:
 		if exists && !cur.IsDir() {
-			if err := root.Remove(rel); err != nil {
+			if err := loc.Remove(); err != nil {
 				return err
 			}
 			exists = false
 		}
 		if !exists {
-			return root.MkdirAll(rel, 0o700)
+			return loc.Mkdir(0o700)
 		}
 		return nil
 	case KindSymlink:
 		if exists && cur.Mode()&fs.ModeSymlink != 0 {
-			if t, err := root.Readlink(rel); err == nil && t == f.Target {
-				return root.Lchown(rel, f.UID, f.GID)
+			if t, err := loc.Readlink(); err == nil && t == f.Target {
+				return loc.Lchown(f.UID, f.GID)
 			}
 		}
 		if exists && cur.IsDir() {
-			if err := root.Remove(rel); err != nil {
+			if err := loc.Remove(); err != nil {
 				return err
 			}
 		}
-		if err := root.MkdirAll(parent, 0o755); err != nil {
-			return err
-		}
-		return SymlinkAt(root, f.Target, rel, f.UID, f.GID)
+		return loc.Symlink(f.Target, f.UID, f.GID)
 	case KindFile:
 		data, err := read(i)
 		if err != nil {
 			return err
 		}
 		if exists && cur.Mode().IsRegular() {
-			if same, _ := sameContent(root, rel, f.SHA256); same {
-				return SetMetaAt(root, rel, f.Mode, f.UID, f.GID)
+			if same, _ := sameContent(loc, f.SHA256); same {
+				return loc.SetMeta(f.Mode, f.UID, f.GID)
 			}
 		}
 		if exists && cur.IsDir() {
-			if err := root.Remove(rel); err != nil {
+			if err := loc.Remove(); err != nil {
 				return err
 			}
 		}
-		if err := root.MkdirAll(parent, 0o755); err != nil {
-			return err
-		}
-		return WriteFileAt(root, rel, data, f.Mode, f.UID, f.GID)
+		return loc.WriteFile(data, f.Mode, f.UID, f.GID)
 	}
 	return fmt.Errorf("unknown snapshot kind %q", f.Kind)
 }
 
-// sameContent reports whether the file at rel hashes to sum.
-func sameContent(root *os.Root, rel, sum string) (bool, error) {
-	f, err := OpenNoFollow(root, rel)
+// sameContent reports whether the file at loc hashes to sum.
+func sameContent(loc *Loc, sum string) (bool, error) {
+	f, err := loc.Open()
 	if err != nil {
 		return false, err
 	}
@@ -598,6 +647,9 @@ func describeSnapshot(f FileSnapshot, i int, read func(i int) ([]byte, error)) s
 	case KindSymlink:
 		return state{text: "(symlink -> " + f.Target + ")\n", meta: meta}
 	}
+	if f.Skipped {
+		return state{text: "(not snapshotted)\n", meta: meta}
+	}
 	if f.Size > maxDiffSize {
 		return state{binary: true, isFile: true, text: f.SHA256, meta: meta}
 	}
@@ -610,12 +662,15 @@ func describeSnapshot(f FileSnapshot, i int, read func(i int) ([]byte, error)) s
 
 // describeCurrent returns the current state of path, read through the Resolver.
 func (s *Store) describeCurrent(path string) state {
-	root, rel, err := s.resolve(path)
+	loc, err := s.resolve(path, false)
+	if errors.Is(err, fs.ErrNotExist) {
+		return state{}
+	}
 	if err != nil {
 		return state{text: "(not readable: " + apperr.From(err).Message + ")\n"}
 	}
-	defer root.Close()
-	fi, err := root.Lstat(rel)
+	defer loc.Close()
+	fi, err := loc.Lstat()
 	if err != nil {
 		return state{}
 	}
@@ -623,14 +678,14 @@ func (s *Store) describeCurrent(path string) state {
 	meta := fmt.Sprintf("mode %04o, owner %d:%d\n", UnixMode(fi.Mode()), uid, gid)
 	switch {
 	case fi.Mode()&fs.ModeSymlink != 0:
-		t, _ := root.Readlink(rel)
+		t, _ := loc.Readlink()
 		return state{text: "(symlink -> " + t + ")\n", meta: meta}
 	case fi.IsDir():
 		return state{text: "(directory)\n", meta: meta}
 	case !fi.Mode().IsRegular():
 		return state{text: "(special file)\n", meta: meta}
 	}
-	f, err := OpenNoFollow(root, rel)
+	f, err := loc.Open()
 	if err != nil {
 		return state{text: "(unreadable: " + err.Error() + ")\n", meta: meta}
 	}

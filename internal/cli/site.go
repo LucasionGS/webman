@@ -312,6 +312,11 @@ func runSiteRemove(e *Env, ctx context.Context, a *app.App, name string, keepLog
 	if noSnapshot {
 		e.Print.Warn("The web root is deleted without a history snapshot, so this removal can't be rolled back.")
 	}
+	if !keepLogs && a.Nginx != nil {
+		if logs, err := a.Nginx.LogRemovals(ctx, site.Name); err == nil && len(logs) > 0 {
+			e.Print.Step("Logs are removed without a snapshot.")
+		}
+	}
 	res, err := a.RemoveSite(ctx, app.RemoveSiteRequest{Site: site.Name, KeepLogs: keepLogs, RemoveRoot: removeRoot, RemoveCert: removeCert, NoSnapshot: noSnapshot}, e.Print.Sink())
 	if err != nil {
 		return err

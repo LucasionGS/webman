@@ -106,27 +106,32 @@ func (l *Local) Apply(ctx context.Context, tx *Transaction) (*Result, error) {
 		return nil, err
 	}
 	defer unlock()
-	if !tx.NoSnapshot {
-		if err := l.pol.checkSnapshotSize(tx, l.cfg.snapshotBudget(history.DefaultDir)); err != nil {
-			return nil, err
-		}
-	}
 	paths, err := l.pol.snapshotPaths(tx)
 	if err != nil {
+		return nil, err
+	}
+	budget := l.cfg.snapshotBudget(history.DefaultDir)
+	if err := checkSnapshotSize(l.pol.snapshotSize(paths), budget); err != nil {
 		return nil, err
 	}
 	rec, err := l.store.Begin(tx.Op, tx.Summary, l.user, argvs(tx.Validate), argvs(tx.Post))
 	if err != nil {
 		return nil, err
 	}
+	rec.SetBudget(budget)
 	res.HistoryID = rec.Entry().ID
 	for _, op := range tx.Ops {
-		if tx.NoSnapshot && op.Kind == OpRemove && op.Recursive {
+		if (tx.NoSnapshot || op.SkipSnapshot) && op.Kind == OpRemove && op.Recursive {
 			rec.Entry().Partial = true
 		}
 	}
-	for _, p := range paths {
-		if err = rec.Add(p); err != nil {
+	for _, sp := range paths {
+		if sp.skip {
+			err = rec.AddSkipped(sp.path)
+		} else {
+			err = rec.Add(sp.path)
+		}
+		if err != nil {
 			break
 		}
 	}
@@ -334,8 +339,14 @@ func (l *Local) HistoryRollback(ctx context.Context, id string) (*history.Entry,
 		return nil, err
 	}
 	rec.Entry().RollbackOf = old.ID
+	rec.SetBudget(l.cfg.snapshotBudget(history.DefaultDir))
 	for _, f := range old.Files {
-		if err = rec.Add(f.Path); err != nil {
+		if f.Skipped {
+			err = rec.AddSkipped(f.Path)
+		} else {
+			err = rec.Add(f.Path)
+		}
+		if err != nil {
 			break
 		}
 	}
