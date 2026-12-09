@@ -132,7 +132,6 @@ func NewRoot(env *Env) *cobra.Command {
 		newAPICmd(env),
 		newCompletionsCmd(env),
 		newVersionCmd(env),
-		newUpdateSelfCmd(env),
 		newPrivCmd(env),
 	)
 	return root

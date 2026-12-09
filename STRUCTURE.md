@@ -154,6 +154,6 @@ Builders fill `// TODO(builder)` bodies in files they own. Exported signatures a
 | h. cli core | builder | `cli/{root,env,output,prompt,errors,help,editor,system,config}.go`, `config/keys.go`, `api/registry.go`, `api/system.go` |
 | i. tui | builder | `internal/tui/**` except `views/history.go` |
 
-**Main session only:** `go.mod`/`go.sum`, `Makefile`, `ipm-package.yaml`, `set_version.sh`, `internal/app/app.go`, `internal/config/{config,credentials,paths}.go`, `internal/apperr/**`, `internal/progress/**`, `internal/buildinfo/**`, `internal/webserver/server.go` (types), `STRUCTURE.md`.
+**Main session only:** `go.mod`/`go.sum`, `Makefile`, `set_version.sh`, `internal/app/app.go`, `internal/config/{config,credentials,paths}.go`, `internal/apperr/**`, `internal/progress/**`, `internal/buildinfo/**`, `internal/webserver/server.go` (types), `STRUCTURE.md`.
 
 The domain packages are vertical slices (service + `cli/<area>.go` + `api/<area>.go`), so each builder can verify its own commands end to end once (h) and (b) land. Until then the cli core in the skeleton already works: help, version, errors, `--json`, Printer and Confirm are implemented.

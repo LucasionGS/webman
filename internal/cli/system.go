@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os/exec"
 	"reflect"
 	"runtime"
 	"strings"
@@ -124,23 +123,6 @@ func newCompletionsCmd(e *Env) *cobra.Command {
 			}
 			_, err = io.WriteString(e.Out, script)
 			return err
-		},
-	}
-}
-
-// newUpdateSelfCmd is `webman update-self`.
-func newUpdateSelfCmd(e *Env) *cobra.Command {
-	return &cobra.Command{
-		Use:   "update-self",
-		Short: "Update webman through IPM",
-		Args:  Args(0, 0),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if _, err := exec.LookPath("ipm"); err != nil {
-				return apperr.Missing("ipm", "Install IPM, then run: ipm install webman")
-			}
-			e.Print.Line("webman is installed through IPM. Update it with:")
-			e.Print.Line("  ipm install webman")
-			return nil
 		},
 	}
 }

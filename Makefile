@@ -1,7 +1,7 @@
 BINARY  := webman
 ALIAS   := wm
 PKG     := github.com/LucasionGS/webman
-VERSION ?= $(shell sed -n 's/^version: "\(.*\)"/\1/p' ipm-package.yaml)
+VERSION ?= $(shell sed -n 's/^var Version = "\(.*\)"/\1/p' internal/buildinfo/buildinfo.go)
 TEMPLATE_REPO ?= https://github.com/LucasionGS/webman-templates.git
 
 LDFLAGS := -s -w \

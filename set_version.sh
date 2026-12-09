@@ -2,7 +2,7 @@
 #####################################
 # webman tool developed by Lucasion #
 #####################################
-# Sets the version everywhere it is stored: ipm-package.yaml and internal/buildinfo/buildinfo.go.
+# Sets the version in internal/buildinfo/buildinfo.go, the one place it is stored.
 # Usage: ./set_version.sh 1.2.3
 
 VERSION="$1"
@@ -17,7 +17,6 @@ fi
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 
-sed -i "s/^version: \".*\"/version: \"$VERSION\"/" "$DIR/ipm-package.yaml"
 sed -i "s/^var Version = \".*\"/var Version = \"$VERSION\"/" "$DIR/internal/buildinfo/buildinfo.go"
 
 echo "Done! Set the version to $VERSION"

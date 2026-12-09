@@ -4,8 +4,8 @@ package buildinfo
 
 import "runtime"
 
-// Version is the webman version. The Makefile overrides it with `-X`; the
-// literal here is kept in sync with ipm-package.yaml by set_version.sh.
+// Version is the webman version: the single source of truth, set by
+// set_version.sh and read by the Makefile, which also stamps it in with `-X`.
 var Version = "0.1.0"
 
 // DefaultTemplateRepo is the git URL of the default template source. It is
@@ -13,7 +13,7 @@ var Version = "0.1.0"
 // any other source.
 var DefaultTemplateRepo = "https://github.com/LucasionGS/webman-templates.git"
 
-// Platform returns the IPM platform string for the running binary, e.g.
+// Platform returns the platform string for the running binary, e.g.
 // `linux_x64` or `linux_arm64`.
 func Platform() string {
 	arch := runtime.GOARCH

@@ -12,14 +12,14 @@ webman runs as your own user. Anything that needs root goes through one validate
 On first run webman reads your existing nginx setup and suggests settings from it. It works out the layout (sites-available/enabled or conf.d), where web roots and logs usually live, the web user, PHP-FPM sockets, certbot and MariaDB.
 
 ## Installation
-With [IPM](https://ipm.ionnet.dev):
-```bash
-ipm install webman
-```
-Or build it yourself (Go 1.27):
+Build it with Go 1.27 and copy the binary onto your PATH:
 ```bash
 make build   # dist/linux_x64/bin/webman and dist/linux_arm64/bin/webman, plus a `wm` symlink
+sudo install -m 755 dist/linux_x64/bin/webman /usr/local/bin/webman
+sudo ln -sf webman /usr/local/bin/wm
 ```
+Each CI run on GitHub also uploads ready-made `linux_x64` and `linux_arm64` builds as artifacts.
+
 Then run `webman` in a terminal. The first start walks you through the setup.
 
 ## Usage
@@ -120,8 +120,8 @@ Running `webman` with no arguments in a terminal opens the TUI. Every command be
 - **Description:** Calls any internal API method by name and prints JSON. Run it without a method to list them all. Handy for scripts and remote use: `ssh server webman api site.list`.
 
 ### Other
-- **Command:** `webman completions bash|fish|zsh` / `webman version` / `webman update-self`
-- **Description:** Shell completions, the version, and updating through IPM.
+- **Command:** `webman completions bash|fish|zsh` / `webman version`
+- **Description:** Shell completions and the version.
 
 ## Configuration
 Settings live in `~/.webman/config.yaml`, or `/etc/webman/config.yaml` when running as root. `WEBMAN_CONFIG` overrides the path. Secrets (the Cloudflare token, database passwords) live next to it in `credentials.yaml`, mode 600. The settings you'll touch most:

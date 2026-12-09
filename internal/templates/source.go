@@ -34,7 +34,7 @@ const (
 var NamePattern = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
 
 // Source provides templates. Extension point: a new kind of source (HTTP
-// tarball, IPM package) implements Source and is built in Service.sources().
+// tarball) implements Source and is built in Service.sources().
 type Source interface {
 	// Name is the source name used in "source/name" refs.
 	Name() string
