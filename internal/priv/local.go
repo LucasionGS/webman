@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"strings"
@@ -21,18 +22,22 @@ type Local struct {
 	opts   Options
 	store  *history.Store
 	pol    *policy
+	cfg    helperConfig
+	cfgErr error  // HelperConfigFile is invalid; every change fails with it
 	user   string // recorded in history entries
 	helper bool   // serving an unprivileged caller: reads are clamped to the read roots
 }
 
-// NewLocal creates a Local executor.
+// NewLocal creates a Local executor. History lives in history.DefaultDir;
+// its keep count and the snapshot limit come from HelperConfigFile. The
+// invoking user's home becomes a managed family only through sudo's own
+// SUDO_USER.
 func NewLocal(opts Options) *Local {
-	return &Local{
-		opts:  opts,
-		store: history.NewStore(opts.HistoryDir, opts.HistoryKeep),
-		pol:   newPolicy(opts.Roots, opts.HistoryDir),
-		user:  system.CurrentUser(),
-	}
+	cfg, cfgErr := loadHelperConfig()
+	pol := newPolicy(opts.Roots, opts.LogPatterns, os.Getenv("SUDO_USER"))
+	store := history.NewStore(history.DefaultDir, cfg.Keep)
+	store.Resolve = pol.resolver()
+	return &Local{opts: opts, store: store, pol: pol, cfg: cfg, cfgErr: cfgErr, user: system.CurrentUser()}
 }
 
 var _ Executor = (*Local)(nil)
@@ -60,7 +65,7 @@ func argvs(cmds []Command) [][]string {
 func (l *Local) preflight(cmds ...[]Command) error {
 	for _, list := range cmds {
 		for _, c := range list {
-			if _, err := resolveCommand(c, l.opts.OS); err != nil {
+			if _, err := l.pol.resolveCommand(c, l.opts.OS); err != nil {
 				return err
 			}
 		}
@@ -75,8 +80,8 @@ func (l *Local) Apply(ctx context.Context, tx *Transaction) (*Result, error) {
 	if tx == nil {
 		return nil, apperr.BadArg("Missing transaction.")
 	}
-	if l.pol.err != nil {
-		return nil, l.pol.err
+	if l.cfgErr != nil {
+		return nil, l.cfgErr
 	}
 	for _, op := range tx.Ops {
 		if err := l.pol.checkOp(op); err != nil {
@@ -101,24 +106,35 @@ func (l *Local) Apply(ctx context.Context, tx *Transaction) (*Result, error) {
 		return nil, err
 	}
 	defer unlock()
+	if !tx.NoSnapshot {
+		if err := l.pol.checkSnapshotSize(tx, l.cfg.snapshotBudget(history.DefaultDir)); err != nil {
+			return nil, err
+		}
+	}
+	paths, err := l.pol.snapshotPaths(tx)
+	if err != nil {
+		return nil, err
+	}
 	rec, err := l.store.Begin(tx.Op, tx.Summary, l.user, argvs(tx.Validate), argvs(tx.Post))
 	if err != nil {
 		return nil, err
 	}
 	res.HistoryID = rec.Entry().ID
-	paths, err := snapshotPaths(tx)
-	if err == nil {
-		for _, p := range paths {
-			if err = rec.Add(p); err != nil {
-				break
-			}
+	for _, op := range tx.Ops {
+		if tx.NoSnapshot && op.Kind == OpRemove && op.Recursive {
+			rec.Entry().Partial = true
+		}
+	}
+	for _, p := range paths {
+		if err = rec.Add(p); err != nil {
+			break
 		}
 	}
 	if err == nil {
 		err = rec.Flush()
 	}
 	if err != nil {
-		_ = rec.Finish(history.StatusFailed)
+		_ = rec.Discard()
 		return nil, err
 	}
 
@@ -162,7 +178,7 @@ func (l *Local) commit(ctx context.Context, rec *history.Recorder, change func()
 		}
 	}
 	for _, c := range validate {
-		out, err := runCommand(ctx, c, l.opts.OS, nil)
+		out, err := l.pol.runCommand(ctx, c, l.opts.OS, nil)
 		if out != nil {
 			res.Validate = append(res.Validate, *out)
 		}
@@ -183,7 +199,7 @@ func (l *Local) commit(ctx context.Context, rec *history.Recorder, change func()
 		}
 	}
 	for _, c := range post {
-		out, err := runCommand(ctx, c, l.opts.OS, nil)
+		out, err := l.pol.runCommand(ctx, c, l.opts.OS, nil)
 		if err != nil {
 			out = &CommandOutput{Argv: c.Argv(), ExitCode: -1, Output: err.Error()}
 		}
@@ -197,39 +213,37 @@ func (l *Local) commit(ctx context.Context, rec *history.Recorder, change func()
 
 // Run implements Executor. Rejects names not in AllowedCommands with apperr.BadArgs.
 func (l *Local) Run(ctx context.Context, cmd Command, sink progress.Sink) (*CommandOutput, error) {
-	return runCommand(ctx, cmd, l.opts.OS, sink)
+	return l.pol.runCommand(ctx, cmd, l.opts.OS, sink)
 }
 
-// checkRead clamps reads when serving an unprivileged caller.
-func (l *Local) checkRead(path string) error {
-	if !l.helper {
-		return checkPathSyntax(path)
-	}
-	return l.pol.checkRead(path)
-}
-
-// ReadFile implements Executor.
+// ReadFile implements Executor. Serving the helper, it reads through the
+// read policy (os.Root of the anchor, no final symlink).
 func (l *Local) ReadFile(ctx context.Context, path string) ([]byte, error) {
-	if err := l.checkRead(path); err != nil {
+	if !l.helper {
+		return os.ReadFile(path)
+	}
+	f, err := l.pol.openRegular(path)
+	if err != nil {
 		return nil, err
 	}
-	return os.ReadFile(path)
+	defer f.Close()
+	return io.ReadAll(f)
 }
 
 // Stat implements Executor.
 func (l *Local) Stat(ctx context.Context, path string) (*FileInfo, error) {
-	if err := l.checkRead(path); err != nil {
-		return nil, err
+	if !l.helper {
+		return statPath(path)
 	}
-	return statPath(path)
+	return l.pol.statRooted(path)
 }
 
 // ReadDir implements Executor.
 func (l *Local) ReadDir(ctx context.Context, path string) ([]FileInfo, error) {
-	if err := l.checkRead(path); err != nil {
-		return nil, err
+	if !l.helper {
+		return readDir(path)
 	}
-	return readDir(path)
+	return l.pol.readDirRooted(path)
 }
 
 // Glob implements Executor.
@@ -249,32 +263,41 @@ func (l *Local) Glob(ctx context.Context, pattern string) ([]string, error) {
 
 // Open implements Executor.
 func (l *Local) Open(ctx context.Context, path string) (io.ReadCloser, error) {
-	if err := l.checkRead(path); err != nil {
-		return nil, err
+	if !l.helper {
+		return os.Open(path)
 	}
-	return os.Open(path)
+	return l.pol.openRegular(path)
 }
 
-// Follow implements Executor (poll-based tail -F; reopen on inode change or truncation).
+// Follow implements Executor (poll-based tail -F; reopen on inode change or
+// truncation). Serving the helper, every reopen goes through the read policy
+// again, so a log replaced by a symlink ends the stream.
 func (l *Local) Follow(ctx context.Context, path string, offset int64) (io.ReadCloser, error) {
-	if err := l.checkRead(path); err != nil {
+	if !l.helper {
+		return followFile(ctx, path, offset)
+	}
+	if err := l.pol.checkRead(path); err != nil {
 		return nil, err
 	}
-	return follow(ctx, path, offset)
+	return follow(ctx, offset, func() (*os.File, error) { return l.pol.openRegular(path) }, func() (fs.FileInfo, error) { return l.pol.lstatRooted(path) })
 }
 
 // HistoryList implements history.Backend.
 func (l *Local) HistoryList(ctx context.Context) ([]history.Entry, error) {
-	if l.pol.err != nil {
-		return nil, l.pol.err
-	}
 	return l.store.List()
 }
 
-// HistoryGet implements history.Backend.
+// HistoryGet implements history.Backend. Every recorded path must pass the
+// write policy before any current file is read for the diff.
 func (l *Local) HistoryGet(ctx context.Context, id string) (*history.Detail, error) {
-	if l.pol.err != nil {
-		return nil, l.pol.err
+	e, _, err := l.store.Load(id)
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range e.Files {
+		if err := l.pol.checkSnapshot(f); err != nil {
+			return nil, err
+		}
 	}
 	return l.store.Get(id)
 }
@@ -284,8 +307,8 @@ func (l *Local) HistoryGet(ctx context.Context, id string) (*history.Detail, err
 // stored validate commands (undoing the rollback on failure), runs the stored
 // post commands and marks the old entry rolled back.
 func (l *Local) HistoryRollback(ctx context.Context, id string) (*history.Entry, error) {
-	if l.pol.err != nil {
-		return nil, l.pol.err
+	if l.cfgErr != nil {
+		return nil, l.cfgErr
 	}
 	unlock, err := l.store.Lock(ctx)
 	if err != nil {
@@ -297,7 +320,7 @@ func (l *Local) HistoryRollback(ctx context.Context, id string) (*history.Entry,
 		return nil, err
 	}
 	for _, f := range old.Files {
-		if err := l.pol.checkWrite(f.Path); err != nil {
+		if err := l.pol.checkSnapshot(f); err != nil {
 			return nil, err
 		}
 	}
@@ -320,7 +343,7 @@ func (l *Local) HistoryRollback(ctx context.Context, id string) (*history.Entry,
 		err = rec.Flush()
 	}
 	if err != nil {
-		_ = rec.Finish(history.StatusFailed)
+		_ = rec.Discard()
 		return nil, err
 	}
 

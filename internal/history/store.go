@@ -35,13 +35,28 @@ func ValidID(id string) bool { return idPattern.MatchString(id) && !strings.Cont
 // Store is the root-side snapshot store on the local filesystem. Only priv
 // uses it, always as root.
 type Store struct {
-	Dir  string // config.History.Dir
+	Dir  string // DefaultDir in production
 	Keep int    // entries kept by Prune; <= 0 = keep all
+	// Resolve confines access to snapshotted paths (snapshot, restore and the
+	// current state in diffs). nil = WholeFS. priv sets it from its policy.
+	Resolve Resolver
 }
+
+// DefaultDir is the fixed, root-owned history directory. It is compiled in
+// rather than configurable, so a caller of the helper can't point it elsewhere.
+const DefaultDir = "/var/lib/webman/history"
 
 // NewStore returns a Store rooted at dir.
 func NewStore(dir string, keep int) *Store {
 	return &Store{Dir: dir, Keep: keep}
+}
+
+// resolve opens the root for path.
+func (s *Store) resolve(path string) (*os.Root, string, error) {
+	if s.Resolve != nil {
+		return s.Resolve(path)
+	}
+	return WholeFS(path)
 }
 
 // Recorder snapshots paths for one transaction. Use Begin → Add (every path
@@ -148,8 +163,13 @@ func (r *Recorder) Add(path string) error {
 	if r.seen[path] {
 		return nil
 	}
+	root, rel, err := r.store.resolve(path)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
 	snap := FileSnapshot{Path: path}
-	fi, err := os.Lstat(path)
+	fi, err := root.Lstat(rel)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		snap.Kind = KindMissing
@@ -161,7 +181,7 @@ func (r *Recorder) Add(path string) error {
 		switch {
 		case fi.Mode()&fs.ModeSymlink != 0:
 			snap.Kind = KindSymlink
-			if snap.Target, err = os.Readlink(path); err != nil {
+			if snap.Target, err = root.Readlink(rel); err != nil {
 				return apperr.Wrap(apperr.General, err, "Could not snapshot %s.", path)
 			}
 		case fi.IsDir():
@@ -169,7 +189,7 @@ func (r *Recorder) Add(path string) error {
 		case fi.Mode().IsRegular():
 			snap.Kind = KindFile
 			snap.Stored = "files/" + strconv.Itoa(len(r.entry.Files))
-			if snap.Size, snap.SHA256, err = copyContent(path, filepath.Join(r.dir, snap.Stored)); err != nil {
+			if snap.Size, snap.SHA256, err = copyContent(root, rel, filepath.Join(r.dir, snap.Stored)); err != nil {
 				return apperr.Wrap(apperr.General, err, "Could not snapshot %s.", path)
 			}
 		default:
@@ -181,9 +201,18 @@ func (r *Recorder) Add(path string) error {
 	return nil
 }
 
+// Discard deletes the entry directory of a transaction that never started
+// changing files (a snapshot failed).
+func (r *Recorder) Discard() error {
+	if !ValidID(r.entry.ID) {
+		return nil
+	}
+	return os.RemoveAll(r.dir)
+}
+
 // copyContent copies a regular file into the store (0600) and returns its size and SHA-256.
-func copyContent(src, dst string) (int64, string, error) {
-	in, err := os.OpenFile(src, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+func copyContent(root *os.Root, rel, dst string) (int64, string, error) {
+	in, err := OpenNoFollow(root, rel)
 	if err != nil {
 		return 0, "", err
 	}
@@ -203,6 +232,26 @@ func copyContent(src, dst string) (int64, string, error) {
 	return n, hex.EncodeToString(h.Sum(nil)), err
 }
 
+// writePrivate atomically writes a file inside the (private) history dir.
+func writePrivate(path string, data []byte) error {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	f, err := os.Open(tmp)
+	if err == nil {
+		err = f.Sync()
+		_ = f.Close()
+	}
+	if err == nil {
+		err = os.Rename(tmp, path)
+	}
+	if err != nil {
+		_ = os.Remove(tmp)
+	}
+	return err
+}
+
 // Flush writes entry.json with the snapshots recorded so far, so an
 // interrupted transaction can still be restored by hand.
 func (r *Recorder) Flush() error {
@@ -210,7 +259,7 @@ func (r *Recorder) Flush() error {
 	if err != nil {
 		return err
 	}
-	if err := WriteFileAtomic(filepath.Join(r.dir, "entry.json"), append(data, '\n'), 0o600, os.Geteuid(), os.Getegid()); err != nil {
+	if err := writePrivate(filepath.Join(r.dir, "entry.json"), append(data, '\n')); err != nil {
 		return apperr.Wrap(apperr.General, err, "Could not write history entry %s.", r.entry.ID)
 	}
 	return nil
@@ -228,10 +277,16 @@ func (r *Recorder) Restore() error {
 }
 
 // RestoreFrom puts the given snapshots back (used by Restore, and by a
-// rollback with another entry's snapshots). It first removes, in reverse
-// order, paths that were missing (directories only when empty), then
-// recreates directories, files and symlinks in order. It keeps going after
-// an error and returns all errors joined.
+// rollback with another entry's snapshots), every path through the Store's
+// Resolver. Three passes:
+//  1. remove, newest first, paths that were missing (directories only when empty);
+//  2. recreate, in order, directories (root-owned 0700 for now), files and
+//     symlinks (with their final owner and mode);
+//  3. set the final owner and mode of directories, deepest first, after all
+//     their children exist, so no other account owns a directory while
+//     root is still writing into it.
+//
+// It keeps going after an error and returns all errors joined.
 func (r *Recorder) RestoreFrom(files []FileSnapshot, read func(i int) ([]byte, error)) error {
 	var errs []error
 	for i := len(files) - 1; i >= 0; i-- {
@@ -239,94 +294,125 @@ func (r *Recorder) RestoreFrom(files []FileSnapshot, read func(i int) ([]byte, e
 		if f.Kind != KindMissing {
 			continue
 		}
-		fi, err := os.Lstat(f.Path)
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		err = os.Remove(f.Path)
-		if err != nil && fi.IsDir() && errors.Is(err, syscall.ENOTEMPTY) {
-			continue // holds files the transaction did not create; leave it
-		}
-		if err != nil {
-			errs = append(errs, err)
+		if err := r.removeMissing(f.Path); err != nil {
+			errs = append(errs, fmt.Errorf("restore %s: %w", f.Path, err))
 		}
 	}
+	var dirs []FileSnapshot
 	for i, f := range files {
-		if err := restoreOne(f, i, read); err != nil {
+		if f.Kind == KindDir {
+			dirs = append(dirs, f)
+		}
+		if err := r.restoreOne(f, i, read); err != nil {
+			errs = append(errs, fmt.Errorf("restore %s: %w", f.Path, err))
+		}
+	}
+	sort.SliceStable(dirs, func(i, j int) bool {
+		return strings.Count(dirs[i].Path, "/") > strings.Count(dirs[j].Path, "/")
+	})
+	for _, f := range dirs {
+		root, rel, err := r.store.resolve(f.Path)
+		if err == nil {
+			err = SetMetaAt(root, rel, f.Mode, f.UID, f.GID)
+			_ = root.Close()
+		}
+		if err != nil {
 			errs = append(errs, fmt.Errorf("restore %s: %w", f.Path, err))
 		}
 	}
 	return errors.Join(errs...)
 }
 
-// restoreOne restores a single non-missing snapshot.
-func restoreOne(f FileSnapshot, i int, read func(i int) ([]byte, error)) error {
-	cur, err := os.Lstat(f.Path)
+// removeMissing removes a path that did not exist in the snapshot.
+func (r *Recorder) removeMissing(path string) error {
+	root, rel, err := r.store.resolve(path)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	fi, err := root.Lstat(rel)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	err = root.Remove(rel)
+	if err != nil && fi.IsDir() && (errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST)) {
+		return nil // holds files the transaction did not create; leave it
+	}
+	return err
+}
+
+// restoreOne recreates a single non-missing snapshot (directory metadata is set later).
+func (r *Recorder) restoreOne(f FileSnapshot, i int, read func(i int) ([]byte, error)) error {
+	if f.Kind == KindMissing {
+		return nil
+	}
+	root, rel, err := r.store.resolve(f.Path)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	cur, err := root.Lstat(rel)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 	exists := err == nil
+	parent := filepath.Dir(rel)
 	switch f.Kind {
-	case KindMissing:
-		return nil
 	case KindDir:
 		if exists && !cur.IsDir() {
-			if err := os.Remove(f.Path); err != nil {
+			if err := root.Remove(rel); err != nil {
 				return err
 			}
 			exists = false
 		}
 		if !exists {
-			if err := os.MkdirAll(f.Path, 0o755); err != nil {
-				return err
-			}
+			return root.MkdirAll(rel, 0o700)
 		}
-		return SetMeta(f.Path, f.Mode, f.UID, f.GID)
+		return nil
 	case KindSymlink:
 		if exists && cur.Mode()&fs.ModeSymlink != 0 {
-			if t, err := os.Readlink(f.Path); err == nil && t == f.Target {
-				return os.Lchown(f.Path, f.UID, f.GID)
+			if t, err := root.Readlink(rel); err == nil && t == f.Target {
+				return root.Lchown(rel, f.UID, f.GID)
 			}
 		}
 		if exists && cur.IsDir() {
-			if err := os.Remove(f.Path); err != nil {
+			if err := root.Remove(rel); err != nil {
 				return err
 			}
 		}
-		if err := os.MkdirAll(filepath.Dir(f.Path), 0o755); err != nil {
+		if err := root.MkdirAll(parent, 0o755); err != nil {
 			return err
 		}
-		return SymlinkAtomic(f.Target, f.Path, f.UID, f.GID)
+		return SymlinkAt(root, f.Target, rel, f.UID, f.GID)
 	case KindFile:
 		data, err := read(i)
 		if err != nil {
 			return err
 		}
 		if exists && cur.Mode().IsRegular() {
-			if same, _ := sameContent(f.Path, f.SHA256); same {
-				return SetMeta(f.Path, f.Mode, f.UID, f.GID)
+			if same, _ := sameContent(root, rel, f.SHA256); same {
+				return SetMetaAt(root, rel, f.Mode, f.UID, f.GID)
 			}
 		}
 		if exists && cur.IsDir() {
-			if err := os.Remove(f.Path); err != nil {
+			if err := root.Remove(rel); err != nil {
 				return err
 			}
 		}
-		if err := os.MkdirAll(filepath.Dir(f.Path), 0o755); err != nil {
+		if err := root.MkdirAll(parent, 0o755); err != nil {
 			return err
 		}
-		return WriteFileAtomic(f.Path, data, f.Mode, f.UID, f.GID)
+		return WriteFileAt(root, rel, data, f.Mode, f.UID, f.GID)
 	}
 	return fmt.Errorf("unknown snapshot kind %q", f.Kind)
 }
 
-// sameContent reports whether the file at path hashes to sum.
-func sameContent(path, sum string) (bool, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+// sameContent reports whether the file at rel hashes to sum.
+func sameContent(root *os.Root, rel, sum string) (bool, error) {
+	f, err := OpenNoFollow(root, rel)
 	if err != nil {
 		return false, err
 	}
@@ -488,7 +574,7 @@ func (s *Store) Get(id string) (*Detail, error) {
 	}
 	d := &Detail{Entry: *e, Diffs: []FileDiff{}}
 	for i, f := range e.Files {
-		d.Diffs = append(d.Diffs, fileDiff(e.ID, f, i, read))
+		d.Diffs = append(d.Diffs, s.fileDiff(e.ID, f, i, read))
 	}
 	return d, nil
 }
@@ -522,9 +608,14 @@ func describeSnapshot(f FileSnapshot, i int, read func(i int) ([]byte, error)) s
 	return textState(data, meta)
 }
 
-// describeCurrent returns the current state of path.
-func describeCurrent(path string) state {
-	fi, err := os.Lstat(path)
+// describeCurrent returns the current state of path, read through the Resolver.
+func (s *Store) describeCurrent(path string) state {
+	root, rel, err := s.resolve(path)
+	if err != nil {
+		return state{text: "(not readable: " + apperr.From(err).Message + ")\n"}
+	}
+	defer root.Close()
+	fi, err := root.Lstat(rel)
 	if err != nil {
 		return state{}
 	}
@@ -532,23 +623,24 @@ func describeCurrent(path string) state {
 	meta := fmt.Sprintf("mode %04o, owner %d:%d\n", UnixMode(fi.Mode()), uid, gid)
 	switch {
 	case fi.Mode()&fs.ModeSymlink != 0:
-		t, _ := os.Readlink(path)
+		t, _ := root.Readlink(rel)
 		return state{text: "(symlink -> " + t + ")\n", meta: meta}
 	case fi.IsDir():
 		return state{text: "(directory)\n", meta: meta}
 	case !fi.Mode().IsRegular():
 		return state{text: "(special file)\n", meta: meta}
-	case fi.Size() > maxDiffSize:
-		f, err := os.Open(path)
-		if err != nil {
-			return state{binary: true, isFile: true, meta: meta}
-		}
-		defer f.Close()
+	}
+	f, err := OpenNoFollow(root, rel)
+	if err != nil {
+		return state{text: "(unreadable: " + err.Error() + ")\n", meta: meta}
+	}
+	defer f.Close()
+	if fi.Size() > maxDiffSize {
 		h := sha256.New()
 		_, _ = io.Copy(h, f)
 		return state{binary: true, isFile: true, text: hex.EncodeToString(h.Sum(nil)), meta: meta}
 	}
-	data, err := os.ReadFile(path)
+	data, err := io.ReadAll(io.LimitReader(f, maxDiffSize+1))
 	if err != nil {
 		return state{text: "(unreadable: " + err.Error() + ")\n", meta: meta}
 	}
@@ -565,9 +657,9 @@ func textState(data []byte, meta string) state {
 }
 
 // fileDiff compares snapshot i of an entry with the path's current state.
-func fileDiff(id string, f FileSnapshot, i int, read func(i int) ([]byte, error)) FileDiff {
+func (s *Store) fileDiff(id string, f FileSnapshot, i int, read func(i int) ([]byte, error)) FileDiff {
 	before := describeSnapshot(f, i, read)
-	after := describeCurrent(f.Path)
+	after := s.describeCurrent(f.Path)
 	d := FileDiff{Path: f.Path}
 	labelA, labelB := f.Path+" (before "+id+")", f.Path+" (current)"
 	if before.binary || after.binary {

@@ -38,6 +38,14 @@ type SiteFile struct {
 	Path        string `json:"path"`         // current file path
 	EnabledPath string `json:"enabled_path"` // symlink path (sites layout), "" otherwise
 	Enabled     bool   `json:"enabled"`
+	// Conflict is the second file when both `a.conf` and `a.conf.disabled` exist ("" = none). Path is then the live file.
+	Conflict string `json:"conflict,omitempty"`
+}
+
+// ConflictError is the refusal for enabling or disabling a site whose live and disabled files both exist.
+func (f SiteFile) ConflictError() error {
+	return apperr.BadArg("Site %s has both %s and %s.", f.Name, filepath.Base(f.Path), filepath.Base(f.Conflict)).
+		WithHint("Remove or rename one of them (the .disabled file is ignored by nginx), then try again.")
 }
 
 // LayoutFactory builds a Layout from config.
@@ -203,6 +211,7 @@ func (l *DirLayout) Files(ctx context.Context, exec priv.Executor) ([]SiteFile, 
 			WithHint("Check `nginx.sites_dir` with `webman config get nginx.sites_dir`.")
 	}
 	var out []SiteFile
+	live := map[string]int{} // base file name → index in out of the enabled file
 	for _, e := range entries {
 		if e.IsDir || isIgnoredFile(e.Name) {
 			continue
@@ -214,7 +223,22 @@ func (l *DirLayout) Files(ctx context.Context, exec priv.Executor) ([]SiteFile, 
 			continue
 		}
 		out = append(out, SiteFile{Name: SiteNameFromFile(l.cfg.Nginx.Naming, base), Path: filepath.Join(dir, e.Name), Enabled: enabled})
+		if enabled {
+			live[base] = len(out) - 1
+		}
 	}
+	// A live file and its .disabled twin are one site with a conflict: list it once, as the live file.
+	kept := out[:0]
+	for _, f := range out {
+		if !f.Enabled {
+			if i, ok := live[strings.TrimSuffix(filepath.Base(f.Path), DisabledSuffix)]; ok {
+				out[i].Conflict = f.Path
+				continue
+			}
+		}
+		kept = append(kept, f)
+	}
+	out = kept
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out, nil
 }
@@ -248,4 +272,7 @@ func (l *DirLayout) Disable(tx *priv.Transaction, f SiteFile) {
 // Remove implements Layout.
 func (l *DirLayout) Remove(tx *priv.Transaction, f SiteFile) {
 	tx.Remove(f.Path, false)
+	if f.Conflict != "" {
+		tx.Remove(f.Conflict, false)
+	}
 }

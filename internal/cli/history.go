@@ -86,6 +86,9 @@ func newRollbackCmd(e *Env) *cobra.Command {
 			}
 
 			e.Print.Step("Rolling back %s (%s).", d.ID, d.Summary)
+			if d.Partial {
+				e.Print.Warn("This change was made with --no-snapshot; the contents of directories it removed can't be restored.")
+			}
 			changes := rollbackPreview(d)
 			if len(changes) == 0 {
 				e.Print.Step("The files already match this snapshot; the validation and post commands still run.")
@@ -169,6 +172,9 @@ func (e *Env) printHistoryDetail(d *history.Detail) {
 	}
 	if d.RollbackOf != "" {
 		pairs = append(pairs, [2]string{"Rollback of", d.RollbackOf})
+	}
+	if d.Partial {
+		pairs = append(pairs, [2]string{"Note", "made with --no-snapshot; removed directory contents were not saved"})
 	}
 	e.Print.KeyValues(pairs)
 	e.Print.Line("\nFiles before the change:")

@@ -42,12 +42,14 @@ func newSiteCmd(e *Env) *cobra.Command {
 		KeepLogs   bool
 		RemoveRoot bool
 		RemoveCert bool
+		NoSnapshot bool
 	}
 	removeCmd := &cobra.Command{Use: "remove <SITE>", Aliases: []string{"rm"}, Short: "Delete a site", Args: Args(1, 1), RunE: run(func(ctx context.Context, a *app.App, args []string) error {
-		return runSiteRemove(e, ctx, a, args[0], remove.KeepLogs, remove.RemoveRoot, remove.RemoveCert)
+		return runSiteRemove(e, ctx, a, args[0], remove.KeepLogs, remove.RemoveRoot, remove.RemoveCert, remove.NoSnapshot)
 	})}
 	removeCmd.Flags().BoolVar(&remove.KeepLogs, "keep-logs", false, "Keep the site's log files")
 	removeCmd.Flags().BoolVar(&remove.RemoveRoot, "remove-root", false, "Also delete the site's web root")
+	removeCmd.Flags().BoolVar(&remove.NoSnapshot, "no-snapshot", false, "With --remove-root: don't save the web root to history first (the removal can't be rolled back)")
 	removeCmd.Flags().BoolVar(&remove.RemoveCert, "remove-cert", false, "Also delete the site's certbot certificate")
 
 	showCmd := &cobra.Command{Use: "show <SITE>", Short: "Show a site's details", Args: Args(1, 1), RunE: run(func(ctx context.Context, a *app.App, args []string) error {
@@ -106,7 +108,7 @@ func newSiteCmd(e *Env) *cobra.Command {
 			if enable {
 				word, past = "Enabling", "Enabled"
 			}
-			if site.Enabled == enable {
+			if site.Enabled == enable && site.Warning == "" {
 				return e.Print.Result(nil, func() { e.Print.Line("Site %s is already %s.", site.Name, strings.ToLower(past)) })
 			}
 			e.Print.Step("%s site %s...", word, site.Name)
@@ -143,6 +145,11 @@ func printSiteTable(e *Env, sites []app.SiteSummary, withCerts bool) {
 	if len(sites) == 0 {
 		e.Print.Line("No sites found. Create one with `%s site create <DOMAIN>`.", e.Name)
 		return
+	}
+	for _, s := range sites {
+		if s.Warning != "" {
+			e.Print.Warn("%s", s.Warning)
+		}
 	}
 	headers := []string{"name", "enabled", "domains", "target", "ssl"}
 	if withCerts {
@@ -220,6 +227,9 @@ func printSite(e *Env, s *webserver.Site) {
 	if s.Template != "" {
 		pairs = append(pairs, [2]string{"Template", s.Template})
 	}
+	if s.Warning != "" {
+		pairs = append(pairs, [2]string{"Warning", s.Warning})
+	}
 	e.Print.KeyValues(pairs)
 }
 
@@ -271,7 +281,7 @@ func runSiteEdit(e *Env, ctx context.Context, a *app.App, name string) error {
 
 // runSiteRemove confirms and removes a site. The web root and the certificate
 // are only deleted when asked for with a flag or answered "y" interactively.
-func runSiteRemove(e *Env, ctx context.Context, a *app.App, name string, keepLogs, removeRoot, removeCert bool) error {
+func runSiteRemove(e *Env, ctx context.Context, a *app.App, name string, keepLogs, removeRoot, removeCert, noSnapshot bool) error {
 	site, err := a.Web.Site(ctx, name)
 	if err != nil {
 		return err
@@ -296,7 +306,13 @@ func runSiteRemove(e *Env, ctx context.Context, a *app.App, name string, keepLog
 			}
 		}
 	}
-	res, err := a.RemoveSite(ctx, app.RemoveSiteRequest{Site: site.Name, KeepLogs: keepLogs, RemoveRoot: removeRoot, RemoveCert: removeCert}, e.Print.Sink())
+	if noSnapshot && !removeRoot {
+		return apperr.BadArg("--no-snapshot only applies together with --remove-root.").WithUsage()
+	}
+	if noSnapshot {
+		e.Print.Warn("The web root is deleted without a history snapshot, so this removal can't be rolled back.")
+	}
+	res, err := a.RemoveSite(ctx, app.RemoveSiteRequest{Site: site.Name, KeepLogs: keepLogs, RemoveRoot: removeRoot, RemoveCert: removeCert, NoSnapshot: noSnapshot}, e.Print.Sink())
 	if err != nil {
 		return err
 	}

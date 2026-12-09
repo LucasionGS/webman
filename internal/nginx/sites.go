@@ -41,6 +41,9 @@ func (n *Nginx) entries(ctx context.Context) ([]siteEntry, error) {
 				entry.site = SiteFromFile(f, parsed)
 			}
 		}
+		if f.Conflict != "" {
+			entry.site.Warning = f.ConflictError().Error()
+		}
 		out = append(out, entry)
 	}
 	return out, nil
@@ -177,6 +180,9 @@ func (n *Nginx) EnableSite(ctx context.Context, name string) (*priv.Result, erro
 	if err != nil {
 		return nil, err
 	}
+	if e.file.Conflict != "" {
+		return nil, e.file.ConflictError()
+	}
 	if e.file.Enabled {
 		return nil, nil
 	}
@@ -190,6 +196,9 @@ func (n *Nginx) DisableSite(ctx context.Context, name string) (*priv.Result, err
 	e, err := n.find(ctx, name)
 	if err != nil {
 		return nil, err
+	}
+	if e.file.Conflict != "" {
+		return nil, e.file.ConflictError()
 	}
 	if !e.file.Enabled {
 		return nil, nil
@@ -213,11 +222,16 @@ func (n *Nginx) RemoveSite(ctx context.Context, name string, opts webserver.Remo
 	return n.finish(ctx, tx)
 }
 
-// removeLogOps adds ops deleting the site's own logs: a log directory named
-// after the site, or log files whose name contains it (plus rotated copies).
-// Shared logs (a path without the site name) are never touched.
+// removeLogOps adds ops deleting the site's own logs. A whole directory is
+// removed only when it is the per-site log dir of the configured log pattern
+// (the pattern's `{domain}` directory, e.g. /var/www/log/{domain}/) and it
+// neither contains, equals nor lies inside the site's root. Every other log
+// that belongs to the site (its path contains the site name) is removed as an
+// individual file together with its rotated copies. Shared logs are never touched.
 func (n *Nginx) removeLogOps(ctx context.Context, tx *priv.Transaction, e *siteEntry) {
 	name := e.file.Name
+	roots := []string{e.site.Root, n.cfg.SiteRoot(name)}
+	siteLogDirs := n.perSiteLogDirs(name)
 	var logs []string
 	for _, l := range append(append([]webserver.LogRef{}, e.site.AccessLogs...), e.site.ErrorLogs...) {
 		if filepath.IsAbs(l.Path) {
@@ -227,14 +241,14 @@ func (n *Nginx) removeLogOps(ctx context.Context, tx *priv.Transaction, e *siteE
 	removed := map[string]bool{}
 	for _, path := range logs {
 		dir := filepath.Dir(path)
-		if filepath.Base(dir) == name && strings.Count(dir, "/") >= 3 {
+		if siteLogDirs[dir] && !overlapsAny(dir, roots) {
 			if !removed[dir] && n.exists(ctx, dir) {
 				tx.Remove(dir, true)
 				removed[dir] = true
 			}
 			continue
 		}
-		if !strings.Contains(filepath.Base(path), name) {
+		if !strings.Contains(path, name) {
 			continue
 		}
 		candidates := []string{path}
@@ -242,12 +256,44 @@ func (n *Nginx) removeLogOps(ctx context.Context, tx *priv.Transaction, e *siteE
 			candidates = append(candidates, rotated...)
 		}
 		for _, c := range candidates {
-			if !removed[c] && n.exists(ctx, c) && !removed[filepath.Dir(c)] {
+			if !removed[c] && !removed[filepath.Dir(c)] && n.exists(ctx, c) {
 				tx.Remove(c, false)
 				removed[c] = true
 			}
 		}
 	}
+}
+
+// perSiteLogDirs returns the directories the configured log patterns give this
+// site alone: the pattern's parent dir when its last component is `{domain}`.
+func (n *Nginx) perSiteLogDirs(name string) map[string]bool {
+	dirs := map[string]bool{}
+	for _, pattern := range []string{n.cfg.Logs.AccessPattern, n.cfg.Logs.ErrorPattern} {
+		parent := filepath.Dir(pattern)
+		if filepath.Base(parent) != "{domain}" {
+			continue
+		}
+		dir := filepath.Clean(strings.ReplaceAll(parent, "{domain}", name))
+		// Never a dir this close to the filesystem root, whatever the pattern says.
+		if filepath.IsAbs(dir) && strings.Count(dir, "/") >= 3 {
+			dirs[dir] = true
+		}
+	}
+	return dirs
+}
+
+// overlapsAny reports whether dir equals, contains or lies inside any of the paths.
+func overlapsAny(dir string, paths []string) bool {
+	for _, p := range paths {
+		if p == "" || !filepath.IsAbs(p) {
+			continue
+		}
+		p = filepath.Clean(p)
+		if dir == p || strings.HasPrefix(dir, p+"/") || strings.HasPrefix(p, dir+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 // exists reports whether path exists (lstat).

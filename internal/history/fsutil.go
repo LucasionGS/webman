@@ -8,8 +8,25 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 )
+
+// Resolver returns the os.Root through which path must be accessed and the
+// path relative to it. Every read and change of a snapshotted path goes
+// through the returned root, so a symlink planted on the way can never lead
+// outside it. The caller closes the root.
+type Resolver func(path string) (root *os.Root, rel string, err error)
+
+// WholeFS resolves every absolute path against `/` (no confinement). Used by
+// tests and as the Store default.
+func WholeFS(path string) (*os.Root, string, error) {
+	if !filepath.IsAbs(path) || path == "/" {
+		return nil, "", fmt.Errorf("invalid path %q", path)
+	}
+	r, err := os.OpenRoot("/")
+	return r, strings.TrimPrefix(path, "/"), err
+}
 
 // UnixMode converts an fs.FileMode to unix permission bits, including
 // setuid (04000), setgid (02000) and sticky (01000).
@@ -50,20 +67,56 @@ func Owner(fi fs.FileInfo) (uid, gid int) {
 	return 0, 0
 }
 
-// tempName returns a hidden, random sibling name for path.
-func tempName(path string) string {
-	b := make([]byte, 6)
-	_, _ = rand.Read(b)
-	return filepath.Join(filepath.Dir(path), "."+filepath.Base(path)+".webman-"+hex.EncodeToString(b))
+// sameFile reports whether two stat results name the same inode.
+func sameFile(a, b fs.FileInfo) bool {
+	sa, ok1 := a.Sys().(*syscall.Stat_t)
+	sb, ok2 := b.Sys().(*syscall.Stat_t)
+	return ok1 && ok2 && sa.Dev == sb.Dev && sa.Ino == sb.Ino
 }
 
-// WriteFileAtomic replaces path with data: it writes a temp file in the same
-// directory, sets owner and mode (unix bits, see UnixMode), fsyncs it and
-// renames it over path, then fsyncs the directory. An existing symlink at
-// path is replaced, not followed. The parent directory must exist.
-func WriteFileAtomic(path string, data []byte, mode uint32, uid, gid int) error {
-	tmp := tempName(path)
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
+// errSymlink means the final path element is a symlink where a file was expected.
+var errSymlink = errors.New("is a symlink")
+
+// OpenNoFollow opens rel inside root read-only and verifies, after opening,
+// that the final element is not a symlink (os.Root follows symlinks that stay
+// inside the root, so the opened inode is compared with an lstat). FIFOs and
+// devices are refused.
+func OpenNoFollow(root *os.Root, rel string) (*os.File, error) {
+	f, err := root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	fi, err := f.Stat()
+	if err == nil {
+		var li fs.FileInfo
+		if li, err = root.Lstat(rel); err == nil && !sameFile(fi, li) {
+			err = fmt.Errorf("%s: %w", rel, errSymlink)
+		}
+	}
+	if err == nil && !fi.Mode().IsRegular() && !fi.IsDir() {
+		err = fmt.Errorf("%s is not a regular file or directory", rel)
+	}
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+// tempRel returns a hidden, random sibling name for rel.
+func tempRel(rel string) string {
+	b := make([]byte, 6)
+	_, _ = rand.Read(b)
+	return filepath.Join(filepath.Dir(rel), "."+filepath.Base(rel)+".webman-"+hex.EncodeToString(b))
+}
+
+// WriteFileAt replaces rel inside root with data: it writes a temp file in
+// the same directory, sets owner and mode on the open file (unix bits, see
+// UnixMode), fsyncs it and renames it over rel, then fsyncs the directory.
+// An existing symlink at rel is replaced, not followed.
+func WriteFileAt(root *os.Root, rel string, data []byte, mode uint32, uid, gid int) error {
+	tmp := tempRel(rel)
+	f, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
@@ -71,7 +124,7 @@ func WriteFileAtomic(path string, data []byte, mode uint32, uid, gid int) error 
 	defer func() {
 		if !ok {
 			_ = f.Close()
-			_ = os.Remove(tmp)
+			_ = root.Remove(tmp)
 		}
 	}()
 	if _, err := f.Write(data); err != nil {
@@ -90,33 +143,33 @@ func WriteFileAtomic(path string, data []byte, mode uint32, uid, gid int) error 
 	if err := f.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
+	if err := root.Rename(tmp, rel); err != nil {
 		return err
 	}
 	ok = true
-	return SyncDir(filepath.Dir(path))
+	return SyncDirAt(root, filepath.Dir(rel))
 }
 
-// SymlinkAtomic creates or replaces path as a symlink to target (temp link + rename).
-func SymlinkAtomic(target, path string, uid, gid int) error {
-	tmp := tempName(path)
-	if err := os.Symlink(target, tmp); err != nil {
+// SymlinkAt creates or replaces rel inside root as a symlink to target (temp link + rename).
+func SymlinkAt(root *os.Root, target, rel string, uid, gid int) error {
+	tmp := tempRel(rel)
+	if err := root.Symlink(target, tmp); err != nil {
 		return err
 	}
-	if err := os.Lchown(tmp, uid, gid); err != nil {
-		_ = os.Remove(tmp)
+	if err := root.Lchown(tmp, uid, gid); err != nil {
+		_ = root.Remove(tmp)
 		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
+	if err := root.Rename(tmp, rel); err != nil {
+		_ = root.Remove(tmp)
 		return err
 	}
-	return SyncDir(filepath.Dir(path))
+	return SyncDirAt(root, filepath.Dir(rel))
 }
 
-// SyncDir fsyncs a directory so a rename in it is durable.
-func SyncDir(dir string) error {
-	d, err := os.Open(dir)
+// SyncDirAt fsyncs a directory inside root so a rename in it is durable.
+func SyncDirAt(root *os.Root, rel string) error {
+	d, err := root.Open(rel)
 	if err != nil {
 		return err
 	}
@@ -127,20 +180,26 @@ func SyncDir(dir string) error {
 	return nil
 }
 
-// SetMeta sets owner and mode of path without following a final symlink
-// (the mode is skipped for symlinks, which have none on Linux).
-func SetMeta(path string, mode uint32, uid, gid int) error {
-	fi, err := os.Lstat(path)
+// SetMetaAt sets owner and mode of rel inside root on an open descriptor
+// (fchown/fchmod), so a path swapped after a check can't redirect it. A
+// symlink only gets its owner (lchown); symlinks have no mode on Linux.
+func SetMetaAt(root *os.Root, rel string, mode uint32, uid, gid int) error {
+	li, err := root.Lstat(rel)
 	if err != nil {
 		return err
 	}
-	if err := os.Lchown(path, uid, gid); err != nil {
+	if li.Mode()&fs.ModeSymlink != 0 {
+		return root.Lchown(rel, uid, gid)
+	}
+	f, err := OpenNoFollow(root, rel)
+	if err != nil {
 		return err
 	}
-	if fi.Mode()&fs.ModeSymlink != 0 {
-		return nil
+	defer f.Close()
+	if err := f.Chown(uid, gid); err != nil {
+		return err
 	}
-	return os.Chmod(path, FileMode(mode))
+	return f.Chmod(FileMode(mode))
 }
 
 // checkPrivateDir verifies that dir and every ancestor are owned by root (or

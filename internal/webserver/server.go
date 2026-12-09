@@ -42,6 +42,10 @@ type Site struct {
 	// Template is read from the marker comment webman writes on line 1 of
 	// sites it creates: `# webman: template=<source/name>`. "" = unknown.
 	Template string `json:"template,omitempty"`
+
+	// Warning is a problem with the site's files that needs fixing by hand, e.g.
+	// both `a.conf` and `a.conf.disabled` exist. "" = none.
+	Warning string `json:"warning,omitempty"`
 }
 
 // LogRef is one access_log / error_log directive.

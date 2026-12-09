@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -37,7 +38,7 @@ const maxCapture = 4 << 20
 
 // resolveCommand checks a command against AllowedCommands and its argument
 // rules, and returns the absolute path of a root-owned binary.
-func resolveCommand(cmd Command, os_ system.OSInfo) (string, error) {
+func (pol *policy) resolveCommand(cmd Command, osInfo system.OSInfo) (string, error) {
 	if !AllowedCommands[cmd.Name] {
 		return "", apperr.BadArg("Command %q is not allowed to run as root.", cmd.Name).
 			WithHint("Allowed: %s.", strings.Join(allowedNames(), ", "))
@@ -47,7 +48,7 @@ func resolveCommand(cmd Command, os_ system.OSInfo) (string, error) {
 			return "", apperr.BadArg("An argument for %s contains a NUL byte.", cmd.Name)
 		}
 	}
-	if check := argRules[cmd.Name]; check != nil {
+	if check := pol.argRules(cmd.Name); check != nil {
 		if err := check(cmd.Args); err != nil {
 			return "", err
 		}
@@ -68,7 +69,7 @@ func resolveCommand(cmd Command, os_ system.OSInfo) (string, error) {
 		}
 		return p, nil
 	}
-	return "", apperr.Missing(cmd.Name, os_.InstallHint(cmd.Name))
+	return "", apperr.Missing(cmd.Name, osInfo.InstallHint(cmd.Name))
 }
 
 // allowedNames returns the sorted AllowedCommands keys.
@@ -83,13 +84,20 @@ func allowedNames() []string {
 	return names
 }
 
-// argRules blocks arguments that would turn an allowlisted command into
+// argRules returns the argument check that blocks arguments that would turn an allowlisted command into
 // arbitrary code execution (hooks, alternate configs, inline directives).
-var argRules = map[string]func(args []string) error{
-	"nginx":      nginxArgs,
-	"systemctl":  systemctlArgs,
-	"certbot":    certbotArgs,
-	"journalctl": journalctlArgs,
+func (pol *policy) argRules(name string) func(args []string) error {
+	switch name {
+	case "nginx":
+		return nginxArgs
+	case "systemctl":
+		return systemctlArgs
+	case "certbot":
+		return pol.certbotArgs
+	case "journalctl":
+		return journalctlArgs
+	}
+	return nil
 }
 
 // refuse is the error for a blocked argument.
@@ -139,67 +147,108 @@ func nginxArgs(args []string) error {
 }
 
 // systemctlVerbs are the systemctl commands webman may run.
-var systemctlVerbs = []string{
-	"start", "stop", "restart", "reload", "reload-or-restart", "try-restart", "try-reload-or-restart",
-	"status", "is-active", "is-enabled", "is-failed", "enable", "disable", "show", "cat",
-	"list-units", "list-unit-files", "list-timers", "daemon-reload",
-}
+var systemctlVerbs = []string{"start", "stop", "restart", "reload", "status", "is-active", "show"}
 
-// systemctlArgs allows the verbs above on unit names (never unit file paths)
-// and refuses options that leave the local system manager.
+// systemctlUnit matches the units webman manages.
+var systemctlUnit = regexp.MustCompile(`^(nginx|php[0-9.]*-fpm|mariadb|mysql)(\.service)?$|^certbot(\.service|\.timer)?$`)
+
+// systemctlArgs allows one verb from systemctlVerbs on the managed units, plus
+// a few output options.
 func systemctlArgs(args []string) error {
 	verb := ""
-	for _, a := range args {
+	units := 0
+	for i := 0; i < len(args); i++ {
+		a := args[i]
 		if strings.HasPrefix(a, "-") {
-			name, _, _ := strings.Cut(a, "=")
-			if slices.Contains([]string{"--root", "--image", "-H", "--host", "-M", "--machine", "--user", "--global"}, name) ||
-				(len(name) > 1 && name[1] != '-' && strings.ContainsAny(name[1:], "HM")) {
-				return refuse("systemctl", a, "only the local system manager may be used")
+			switch {
+			case slices.Contains([]string{"--quiet", "-q", "--no-pager", "--no-block", "--value", "--plain", "--no-legend", "--full"}, a):
+			case strings.HasPrefix(a, "--property=") && a != "--property=":
+			case a == "-p" && i+1 < len(args):
+				i++
+			default:
+				return refuse("systemctl", a, "unsupported option")
 			}
 			continue
 		}
 		if verb == "" {
-			verb = a
-			if !slices.Contains(systemctlVerbs, verb) {
-				return refuse("systemctl", a, "unsupported systemctl command")
+			if !slices.Contains(systemctlVerbs, a) {
+				return refuse("systemctl", a, "only "+strings.Join(systemctlVerbs, ", ")+" are allowed")
 			}
+			verb = a
 			continue
 		}
-		if strings.Contains(a, "/") {
-			return refuse("systemctl", a, "unit files must be given by name, not path")
+		if !systemctlUnit.MatchString(a) {
+			return refuse("systemctl", a, "only the nginx, php-fpm, certbot and MariaDB/MySQL units are managed")
 		}
+		units++
 	}
-	if verb == "" {
-		return apperr.BadArg("systemctl needs a command such as reload.")
+	if verb == "" || units == 0 {
+		return apperr.BadArg("systemctl needs a command and a unit, e.g. `reload nginx`.")
 	}
 	return nil
 }
 
-// certbotArgs refuses hooks (shell commands run as root), alternate config
-// and state directories and custom control binaries.
-func certbotArgs(args []string) error {
-	blocked := []string{"--config", "-c", "--config-dir", "--work-dir", "--logs-dir"}
-	for i, a := range args {
-		name, _, _ := strings.Cut(a, "=")
-		switch {
-		case strings.HasSuffix(name, "-hook"):
-			return refuse("certbot", a, "hooks run shell commands as root")
-		case strings.HasSuffix(name, "-ctl"):
-			return refuse("certbot", a, "custom control binaries are not allowed")
-		case slices.Contains(blocked, name):
-			return refuse("certbot", a, "alternate certbot directories are not allowed")
-		case name == "--nginx-server-root":
-			val := strings.TrimPrefix(a, name+"=")
-			if val == a {
-				if i+1 >= len(args) {
-					return refuse("certbot", a, "missing value")
-				}
-				val = args[i+1]
+// certbotCommands are the certbot subcommands webman runs.
+var certbotCommands = []string{"certonly", "renew", "delete", "certificates"}
+
+// certbotFlags are the allowed certbot options without a value.
+var certbotFlags = []string{
+	"--nginx", "--webroot", "-n", "--non-interactive", "--agree-tos", "--no-eff-email", "--expand",
+	"--dry-run", "--staging", "--redirect", "--no-redirect", "--keep-until-expiring", "--force-renewal", "--quiet",
+}
+
+// certbotValues are the allowed certbot options with a value, and the value's shape.
+var certbotValues = map[string]*regexp.Regexp{
+	"-d":             regexp.MustCompile(`^[A-Za-z0-9*][A-Za-z0-9*.,-]*$`),
+	"--domains":      regexp.MustCompile(`^[A-Za-z0-9*][A-Za-z0-9*.,-]*$`),
+	"--cert-name":    regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`),
+	"-m":             regexp.MustCompile(`^[^\s@-][^\s@]*@[^\s@]+$`),
+	"--email":        regexp.MustCompile(`^[^\s@-][^\s@]*@[^\s@]+$`),
+	"--server":       regexp.MustCompile(`^https://[A-Za-z0-9.:/_-]+$`),
+	"-w":             nil, // a managed path, checked with the write policy
+	"--webroot-path": nil,
+}
+
+// certbotArgs is an exact-match allowlist: one subcommand from
+// certbotCommands, options from certbotFlags and certbotValues (long options
+// also as --opt=value). Anything else, including abbreviations, is refused.
+func (pol *policy) certbotArgs(args []string) error {
+	sub := ""
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if !strings.HasPrefix(a, "-") {
+			if sub != "" || !slices.Contains(certbotCommands, a) {
+				return refuse("certbot", a, "only one of "+strings.Join(certbotCommands, ", ")+" is allowed")
 			}
-			if err := trustedFile(val); err != nil {
-				return refuse("certbot", val, err.Error())
+			sub = a
+			continue
+		}
+		if slices.Contains(certbotFlags, a) {
+			continue
+		}
+		name, val, hasVal := strings.Cut(a, "=")
+		shape, ok := certbotValues[name]
+		if !ok || (hasVal && !strings.HasPrefix(name, "--")) {
+			return refuse("certbot", a, "option not allowed")
+		}
+		if !hasVal {
+			if i+1 >= len(args) {
+				return refuse("certbot", a, "missing value")
+			}
+			i++
+			val = args[i]
+		}
+		if shape != nil && !shape.MatchString(val) {
+			return refuse("certbot", val, "invalid value for "+name)
+		}
+		if shape == nil {
+			if err := pol.checkWrite(val); err != nil {
+				return err
 			}
 		}
+	}
+	if sub == "" {
+		return apperr.BadArg("certbot needs a subcommand: %s.", strings.Join(certbotCommands, ", "))
 	}
 	return nil
 }
@@ -249,8 +298,8 @@ func (l *lockedWriter) Write(p []byte) (int, error) {
 // runCommand runs a resolved, allowlisted command as the current (root)
 // user with a fixed environment, no shell and no stdin, streaming combined
 // output lines to sink.
-func runCommand(ctx context.Context, cmd Command, osInfo system.OSInfo, sink progress.Sink) (*CommandOutput, error) {
-	bin, err := resolveCommand(cmd, osInfo)
+func (pol *policy) runCommand(ctx context.Context, cmd Command, osInfo system.OSInfo, sink progress.Sink) (*CommandOutput, error) {
+	bin, err := pol.resolveCommand(cmd, osInfo)
 	if err != nil {
 		return nil, err
 	}

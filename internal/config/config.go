@@ -42,7 +42,6 @@ type Config struct {
 	DNS       DNSConfig       `yaml:"dns" json:"dns"`
 	DB        DBConfig        `yaml:"db" json:"db"`
 	Templates TemplatesConfig `yaml:"templates" json:"templates"`
-	History   HistoryConfig   `yaml:"history" json:"history"`
 
 	// Editor used by `config edit`, `site edit` and the TUI. "" = $VISUAL → $EDITOR → vim → nano → vi.
 	Editor string `yaml:"editor" json:"editor"`
@@ -139,12 +138,6 @@ type TemplateSource struct {
 	Path string `yaml:"path,omitempty" json:"path,omitempty"` // directory (type dir); git sources use Paths.SourcesDir/<name>
 }
 
-// HistoryConfig holds snapshot settings.
-type HistoryConfig struct {
-	Dir  string `yaml:"dir" json:"dir"`   // root-owned, e.g. /var/lib/webman/history
-	Keep int    `yaml:"keep" json:"keep"` // entries kept; older ones are pruned after each transaction
-}
-
 // Defaults returns a Config with every default filled in. Detected values
 // from `webman init` overwrite these.
 func Defaults() *Config {
@@ -184,10 +177,6 @@ func Defaults() *Config {
 				{Name: "default", Type: "git", URL: buildinfo.DefaultTemplateRepo},
 			},
 			Default: "static",
-		},
-		History: HistoryConfig{
-			Dir:  "/var/lib/webman/history",
-			Keep: 50,
 		},
 	}
 }

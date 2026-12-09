@@ -19,6 +19,9 @@ type RemoveSiteRequest struct {
 	// Optional extras, default no (asked separately in the CLI/TUI).
 	RemoveRoot bool `json:"remove_root"`
 	RemoveCert bool `json:"remove_cert"`
+	// NoSnapshot skips saving the web root's contents to history before it is deleted
+	// (faster for big roots, but the removal can't be rolled back). Only used with RemoveRoot.
+	NoSnapshot bool `json:"no_snapshot,omitempty"`
 }
 
 // RemoveSiteResult reports RemoveSite.
@@ -66,6 +69,7 @@ func (a *App) RemoveSite(ctx context.Context, req RemoveSiteRequest, sink progre
 		} else {
 			sink.Step(fmt.Sprintf("Removing web root %s...", root))
 			tx := priv.NewTransaction("site.remove-root", "Remove web root of "+site.Name).Remove(root, true)
+			tx.NoSnapshot = req.NoSnapshot
 			if _, err := a.Priv.Apply(ctx, tx); err != nil {
 				res.Warnings = append(res.Warnings, "Could not remove the web root: "+err.Error())
 			} else {

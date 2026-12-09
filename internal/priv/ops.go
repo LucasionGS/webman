@@ -2,6 +2,7 @@ package priv
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/user"
@@ -47,35 +48,53 @@ func (pol *policy) checkOp(op Op) error {
 	if err := pol.checkWrite(op.Path); err != nil {
 		return err
 	}
+	isAnchor := anchor(op.Path, pol.writeRoots) == op.Path
 	switch op.Kind {
-	case OpWrite, OpChown:
+	case OpWrite:
 		return checkMode(op.Path, op.Mode, false)
+	case OpChown:
+		return checkMode(op.Path, op.Mode, true)
 	case OpMkdir:
 		return checkMode(op.Path, op.Mode, true)
 	case OpSymlink:
-		if err := checkPathSyntax(op.Target); err != nil {
-			return apperr.BadArg("Symlink target %q for %s must be an absolute, clean path.", op.Target, op.Path)
+		if checkPathSyntax(op.Target) != nil || checkDotfiles(op.Target) != nil || anchor(op.Target, pol.readRoots) == "" {
+			return apperr.BadArg("Symlink target %q for %s must be an absolute, clean path inside the directories webman manages.", op.Target, op.Path)
 		}
 	case OpRename:
-		return pol.checkWrite(op.Target)
+		if err := pol.checkWrite(op.Target); err != nil {
+			return err
+		}
+		if anchor(op.Path, pol.writeRoots) != anchor(op.Target, pol.writeRoots) {
+			return apperr.BadArg("Cannot rename %s to %s: they are in different managed directories.", op.Path, op.Target)
+		}
 	case OpRemove:
 	default:
 		return apperr.BadArg("Unknown file operation %q.", op.Kind)
 	}
+	if isAnchor {
+		return apperr.BadArg("Refusing to %s %s itself.", op.Kind, op.Path)
+	}
 	return nil
 }
 
-// applyOp performs one op as root. The policy is checked again right before
-// the change, since an earlier op may have changed the directories on the way.
+// applyOp performs one op as root, relative to the os.Root of the path's
+// anchor, so no symlink can redirect it outside. Owners and modes are set on
+// open descriptors.
 func (pol *policy) applyOp(op Op) error {
 	if err := pol.checkOp(op); err != nil {
 		return err
 	}
-	cur, statErr := os.Lstat(op.Path)
+	root, rel, err := pol.open(op.Path, true)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	cur, statErr := root.Lstat(rel)
 	exists := statErr == nil
 	if statErr != nil && !errors.Is(statErr, fs.ErrNotExist) {
 		return statErr
 	}
+	parent := filepath.Dir(rel)
 
 	switch op.Kind {
 	case OpWrite:
@@ -94,10 +113,10 @@ func (pol *policy) applyOp(op Op) error {
 		if err != nil {
 			return err
 		}
-		if err := os.MkdirAll(filepath.Dir(op.Path), 0o755); err != nil {
+		if err := root.MkdirAll(parent, 0o755); err != nil {
 			return err
 		}
-		return history.WriteFileAtomic(op.Path, op.Content, history.UnixMode(mode), uid, gid)
+		return history.WriteFileAt(root, rel, op.Content, history.UnixMode(mode), uid, gid)
 
 	case OpSymlink:
 		if exists && cur.IsDir() {
@@ -107,10 +126,10 @@ func (pol *policy) applyOp(op Op) error {
 		if err != nil {
 			return err
 		}
-		if err := os.MkdirAll(filepath.Dir(op.Path), 0o755); err != nil {
+		if err := root.MkdirAll(parent, 0o755); err != nil {
 			return err
 		}
-		return history.SymlinkAtomic(op.Target, op.Path, uid, gid)
+		return history.SymlinkAt(root, op.Target, rel, uid, gid)
 
 	case OpRemove:
 		if !exists {
@@ -120,9 +139,9 @@ func (pol *policy) applyOp(op Op) error {
 			if !op.Recursive {
 				return apperr.Failed("Cannot remove %s: it is a directory and the removal is not recursive.", op.Path)
 			}
-			return os.RemoveAll(op.Path)
+			return root.RemoveAll(rel)
 		}
-		return os.Remove(op.Path)
+		return root.Remove(rel)
 
 	case OpMkdir:
 		if exists && !cur.IsDir() {
@@ -140,25 +159,29 @@ func (pol *policy) applyOp(op Op) error {
 		if err != nil {
 			return err
 		}
-		if err := os.MkdirAll(op.Path, 0o755); err != nil {
+		if err := root.MkdirAll(rel, 0o755); err != nil {
 			return err
 		}
-		return history.SetMeta(op.Path, history.UnixMode(mode), uid, gid)
+		return history.SetMetaAt(root, rel, history.UnixMode(mode), uid, gid)
 
 	case OpRename:
 		if !exists {
 			return apperr.Failed("Cannot rename %s: it does not exist.", op.Path)
 		}
-		if fi, err := os.Lstat(op.Target); err == nil && fi.IsDir() {
+		target, err := filepath.Rel(anchor(op.Path, pol.writeRoots), op.Target)
+		if err != nil {
+			return err
+		}
+		if fi, err := root.Lstat(target); err == nil && fi.IsDir() {
 			return apperr.Failed("Cannot rename %s to %s: a directory is in the way.", op.Path, op.Target)
 		}
-		if err := os.MkdirAll(filepath.Dir(op.Target), 0o755); err != nil {
+		if err := root.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			return err
 		}
-		if err := os.Rename(op.Path, op.Target); err != nil {
+		if err := root.Rename(rel, target); err != nil {
 			return err
 		}
-		return history.SyncDir(filepath.Dir(op.Target))
+		return history.SyncDirAt(root, filepath.Dir(target))
 
 	case OpChown:
 		if !exists {
@@ -173,7 +196,10 @@ func (pol *policy) applyOp(op Op) error {
 		if op.Mode != 0 {
 			mode = history.UnixMode(op.Mode)
 		}
-		return history.SetMeta(op.Path, mode, uid, gid)
+		if !cur.IsDir() && mode&0o6000 != 0 {
+			mode &^= 0o6000 // chown would clear these anyway; never re-add setuid/setgid to a file
+		}
+		return history.SetMetaAt(root, rel, mode, uid, gid)
 	}
 	return apperr.BadArg("Unknown file operation %q.", op.Kind)
 }
@@ -191,10 +217,68 @@ func owners(op Op, defUID, defGID int) (int, int, error) {
 	return uid, gid, nil
 }
 
+// walkRemoved calls fn for every path below each directory the transaction
+// removes recursively (parents first), through the policy's roots.
+func (pol *policy) walkRemoved(tx *Transaction, fn func(path string, d fs.DirEntry) error) error {
+	for _, op := range tx.Ops {
+		if op.Kind != OpRemove || !op.Recursive {
+			continue
+		}
+		root, rel, err := pol.open(op.Path, true)
+		if err != nil {
+			return err
+		}
+		a := anchor(op.Path, pol.writeRoots)
+		fi, err := root.Lstat(rel)
+		if err != nil || !fi.IsDir() {
+			_ = root.Close()
+			continue
+		}
+		err = fs.WalkDir(root.FS(), rel, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			return fn(filepath.Join(a, p), d)
+		})
+		_ = root.Close()
+		if err != nil {
+			return apperr.Wrap(apperr.General, err, "Could not read %s.", op.Path)
+		}
+	}
+	return nil
+}
+
+// checkSnapshotSize refuses a transaction whose recursive removals would
+// snapshot more than budget bytes.
+func (pol *policy) checkSnapshotSize(tx *Transaction, budget int64) error {
+	var total int64
+	err := pol.walkRemoved(tx, func(p string, d fs.DirEntry) error {
+		if d.Type().IsRegular() {
+			if fi, err := d.Info(); err == nil {
+				total += fi.Size()
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if total > budget {
+		return apperr.BadArg("Removing this would need a %s snapshot, over the limit of %s.", mib(total), mib(budget)).
+			WithHint("Pass --no-snapshot to remove it without a snapshot; that removal can't be rolled back. The limit is max_snapshot_bytes in %s (and at most half the free space).", HelperConfigFile)
+	}
+	return nil
+}
+
+// mib formats a byte count.
+func mib(n int64) string {
+	return fmt.Sprintf("%.1f MiB", float64(n)/(1<<20))
+}
+
 // snapshotPaths lists everything to snapshot for tx in order: missing
-// ancestors (top-down) before each path, and the contents of directories
-// removed recursively (parents first).
-func snapshotPaths(tx *Transaction) ([]string, error) {
+// ancestors inside managed directories (top-down) before each path, and,
+// unless tx.NoSnapshot, the contents of directories removed recursively.
+func (pol *policy) snapshotPaths(tx *Transaction) ([]string, error) {
 	var out []string
 	seen := map[string]bool{}
 	add := func(p string) {
@@ -205,7 +289,7 @@ func snapshotPaths(tx *Transaction) ([]string, error) {
 	}
 	for _, p := range tx.Paths() {
 		var missing []string
-		for dir := filepath.Dir(p); dir != "/" && dir != "."; dir = filepath.Dir(dir) {
+		for dir := filepath.Dir(p); pol.checkWrite(dir) == nil; dir = filepath.Dir(dir) {
 			if _, err := os.Lstat(dir); err == nil {
 				break
 			}
@@ -216,24 +300,12 @@ func snapshotPaths(tx *Transaction) ([]string, error) {
 		}
 		add(p)
 	}
-	for _, op := range tx.Ops {
-		if op.Kind != OpRemove || !op.Recursive {
-			continue
-		}
-		fi, err := os.Lstat(op.Path)
-		if err != nil || !fi.IsDir() {
-			continue
-		}
-		err = filepath.WalkDir(op.Path, func(p string, d fs.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			add(p)
-			return nil
-		})
-		if err != nil {
-			return nil, apperr.Wrap(apperr.General, err, "Could not snapshot %s.", op.Path)
-		}
+	if tx.NoSnapshot {
+		return out, nil
 	}
-	return out, nil
+	err := pol.walkRemoved(tx, func(p string, d fs.DirEntry) error {
+		add(p)
+		return nil
+	})
+	return out, err
 }

@@ -10,7 +10,7 @@
 // history must not import priv (priv imports history). Commands are stored as
 // plain argv slices for that reason.
 //
-// On-disk layout (Dir is config.History.Dir, root-owned, mode 0700):
+// On-disk layout (Dir is DefaultDir, root-owned, mode 0700):
 //
 //	<Dir>/<ID>/entry.json     Entry
 //	<Dir>/<ID>/files/<n>      content of Files[n] when it was a regular file
@@ -49,6 +49,10 @@ type Entry struct {
 	Post     [][]string `json:"post,omitempty"`
 
 	RollbackOf string `json:"rollback_of,omitempty"` // ID of the entry this rollback restored; "" for normal changes
+
+	// Partial is true when the transaction ran with NoSnapshot: the contents of
+	// directories it removed recursively were not saved and can't be restored.
+	Partial bool `json:"partial,omitempty"`
 }
 
 // File kinds for FileSnapshot.Kind.

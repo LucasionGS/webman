@@ -81,12 +81,10 @@ func New(opts Options) (*App, error) {
 
 	a.Priv = priv.New(priv.Options{
 		Interactive: opts.Interactive,
-		HistoryDir:  cfg.History.Dir,
-		HistoryKeep: cfg.History.Keep,
 		OS:          a.OS,
-		// Extra write roots for the root side, on top of priv.DefaultRoots
-		Roots: priv.RootsFromPatterns(cfg.Nginx.ConfDir, cfg.Nginx.AvailableDir, cfg.Nginx.EnabledDir, cfg.Nginx.SitesDir,
-			cfg.Web.Root, cfg.Logs.AccessPattern, cfg.Logs.ErrorPattern),
+		// Configured dirs for the root side; it only accepts them inside its own allow list (priv.DefaultRoots + the user's home)
+		Roots:       priv.RootsFromPatterns(cfg.Nginx.ConfDir, cfg.Nginx.AvailableDir, cfg.Nginx.EnabledDir, cfg.Nginx.SitesDir, cfg.Web.Root),
+		LogPatterns: []string{cfg.Logs.AccessPattern, cfg.Logs.ErrorPattern},
 	})
 	a.History = history.NewService(a.Priv)
 

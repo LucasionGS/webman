@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/LucasionGS/webman/internal/apperr"
 	"github.com/LucasionGS/webman/internal/history"
 )
 
@@ -28,9 +29,6 @@ func toFileInfo(path string, fi fs.FileInfo) FileInfo {
 		IsDir:   fi.IsDir(),
 	}
 	info.UID, info.GID = history.Owner(fi)
-	if fi.Mode()&fs.ModeSymlink != 0 {
-		info.Link, _ = os.Readlink(path)
-	}
 	return info
 }
 
@@ -41,6 +39,9 @@ func statPath(path string) (*FileInfo, error) {
 		return nil, err
 	}
 	info := toFileInfo(path, fi)
+	if fi.Mode()&fs.ModeSymlink != 0 {
+		info.Link, _ = os.Readlink(path)
+	}
 	return &info, nil
 }
 
@@ -60,7 +61,11 @@ func readDir(path string) ([]FileInfo, error) {
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, toFileInfo(p, fi))
+		info := toFileInfo(p, fi)
+		if fi.Mode()&fs.ModeSymlink != 0 {
+			info.Link, _ = os.Readlink(p)
+		}
+		out = append(out, info)
 	}
 	return out, nil
 }
@@ -112,19 +117,26 @@ func globStrict(pattern string) ([]string, error) {
 
 // follower streams appended bytes of a file like `tail -F`.
 type follower struct {
-	path   string
+	open   func() (*os.File, error)    // (re)opens the file; re-validated every time
+	lstat  func() (fs.FileInfo, error) // the path's current state, for rotation
 	pr     *io.PipeReader
 	pw     *io.PipeWriter
 	cancel context.CancelFunc
 }
 
+// followFile follows a path as the current user.
+func followFile(ctx context.Context, path string, offset int64) (io.ReadCloser, error) {
+	return follow(ctx, offset, func() (*os.File, error) { return os.Open(path) }, func() (fs.FileInfo, error) { return os.Stat(path) })
+}
+
 // follow starts a follower from offset (-1 = current end). It polls, reopens
-// the path when its inode changes (rotation) and seeks to 0 on truncation.
-// It runs as the current user; the helper calls it as root.
-func follow(ctx context.Context, path string, offset int64) (io.ReadCloser, error) {
+// through open when the path names another inode (rotation) and seeks to 0
+// on truncation. A missing file is waited for; any other open error (for
+// example the path turned into a symlink) ends the stream with that error.
+func follow(ctx context.Context, offset int64, open func() (*os.File, error), lstat func() (fs.FileInfo, error)) (io.ReadCloser, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	pr, pw := io.Pipe()
-	f := &follower{path: path, pr: pr, pw: pw, cancel: cancel}
+	f := &follower{open: open, lstat: lstat, pr: pr, pw: pw, cancel: cancel}
 	go f.loop(ctx, offset)
 	return f, nil
 }
@@ -154,7 +166,9 @@ func (f *follower) loop(ctx context.Context, offset int64) {
 
 	for {
 		if file == nil {
-			if fh, err := os.Open(f.path); err == nil {
+			fh, err := f.open()
+			switch {
+			case err == nil:
 				file = fh
 				if fi, err := fh.Stat(); err == nil {
 					ino = inode(fi)
@@ -165,11 +179,11 @@ func (f *follower) loop(ctx context.Context, offset int64) {
 				if _, err := fh.Seek(max(pos, 0), io.SeekStart); err != nil {
 					pos = 0
 				}
-			} else if errors.Is(err, fs.ErrPermission) {
+			case errors.Is(err, fs.ErrNotExist):
+				pos = 0 // not there yet: once it appears, read it from the start
+			default:
 				f.pw.CloseWithError(err)
 				return
-			} else {
-				pos = 0 // not there yet: once it appears, read it from the start
 			}
 		}
 		if file != nil {
@@ -185,15 +199,14 @@ func (f *follower) loop(ctx context.Context, offset int64) {
 					break
 				}
 			}
-			// Rotation: the path now names another file (or none). Reopen it from the start.
-			fi, err := os.Stat(f.path)
-			if err != nil || inode(fi) != ino {
-				if err == nil {
-					_ = file.Close()
-					file, pos = nil, 0
-					continue
-				}
-			} else if fi.Size() < pos {
+			// Rotation: the path now names another file (or a symlink). Reopen it from the start.
+			fi, err := f.lstat()
+			if err == nil && inode(fi) != ino {
+				_ = file.Close()
+				file, pos = nil, 0
+				continue
+			}
+			if err == nil && fi.Size() < pos {
 				pos = 0 // truncated in place
 				_, _ = file.Seek(0, io.SeekStart)
 			}
@@ -213,4 +226,85 @@ func inode(fi fs.FileInfo) uint64 {
 		return st.Ino
 	}
 	return 0
+}
+
+// openRegular opens a regular file for reading through the read policy
+// (anchor os.Root, final element not a symlink).
+func (pol *policy) openRegular(path string) (*os.File, error) {
+	root, rel, err := pol.open(path, false)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	f, err := history.OpenNoFollow(root, rel)
+	if err != nil {
+		return nil, err
+	}
+	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, apperr.BadArg("%s is not a regular file.", path)
+	}
+	return f, nil
+}
+
+// lstatRooted lstat()s a path through the read policy.
+func (pol *policy) lstatRooted(path string) (fs.FileInfo, error) {
+	root, rel, err := pol.open(path, false)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return root.Lstat(rel)
+}
+
+// statRooted returns FileInfo for a path through the read policy.
+func (pol *policy) statRooted(path string) (*FileInfo, error) {
+	root, rel, err := pol.open(path, false)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	fi, err := root.Lstat(rel)
+	if err != nil {
+		return nil, err
+	}
+	info := toFileInfo(path, fi)
+	if fi.Mode()&fs.ModeSymlink != 0 {
+		info.Link, _ = root.Readlink(rel)
+	}
+	return &info, nil
+}
+
+// readDirRooted lists a directory through the read policy.
+func (pol *policy) readDirRooted(path string) ([]FileInfo, error) {
+	root, rel, err := pol.open(path, false)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	d, err := history.OpenNoFollow(root, rel)
+	if err != nil {
+		return nil, err
+	}
+	defer d.Close()
+	entries, err := d.ReadDir(-1)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]FileInfo, 0, len(entries))
+	for _, e := range entries {
+		if checkDotfiles(e.Name()) != nil {
+			continue
+		}
+		fi, err := root.Lstat(filepath.Join(rel, e.Name()))
+		if err != nil {
+			continue
+		}
+		info := toFileInfo(filepath.Join(path, e.Name()), fi)
+		if fi.Mode()&fs.ModeSymlink != 0 {
+			info.Link, _ = root.Readlink(filepath.Join(rel, e.Name()))
+		}
+		out = append(out, info)
+	}
+	return out, nil
 }

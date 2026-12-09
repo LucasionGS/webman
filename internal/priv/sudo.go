@@ -82,9 +82,8 @@ func (s *Sudo) command(ctx context.Context, req *Request) (*exec.Cmd, error) {
 	if err != nil {
 		return nil, err
 	}
-	req.HistoryDir = s.opts.HistoryDir
-	req.HistoryKeep = s.opts.HistoryKeep
 	req.Roots = s.opts.Roots
+	req.LogPatterns = s.opts.LogPatterns
 	req.User = system.CurrentUser()
 
 	var args []string
@@ -397,7 +396,7 @@ func (s *Sudo) Follow(ctx context.Context, path string, offset int64) (io.ReadCl
 		_ = f.Close()
 	}
 	if !denied(err) {
-		return follow(ctx, path, offset)
+		return followFile(ctx, path, offset)
 	}
 	return s.stream(ctx, &Request{Kind: ReqFollow, Path: path, Offset: offset})
 }

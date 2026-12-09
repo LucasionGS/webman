@@ -33,12 +33,11 @@ type Request struct {
 	Offset      int64        `json:"offset,omitempty"`
 	ID          string       `json:"id,omitempty"`
 
-	// History settings from the user's config.
-	HistoryDir  string `json:"history_dir"`
-	HistoryKeep int    `json:"history_keep"`
-	// Roots are Options.Roots; the helper validates them (see newPolicy).
-	Roots []string `json:"roots,omitempty"`
-	User  string   `json:"user"` // invoking user, recorded in history
+	// Roots and LogPatterns are Options.Roots and Options.LogPatterns; the
+	// helper only accepts them inside its own allow list (see newPolicy).
+	Roots       []string `json:"roots,omitempty"`
+	LogPatterns []string `json:"log_patterns,omitempty"`
+	User        string   `json:"user"` // invoking user; the helper prefers sudo's SUDO_USER
 }
 
 // Response is written by the helper to stdout as newline-delimited JSON

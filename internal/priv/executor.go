@@ -77,13 +77,13 @@ type Options struct {
 	// Interactive allows sudo to prompt for a password (a TTY is available and --no-input is not set).
 	// When false, sudo is called with -n and a password request fails with apperr.NeedsSudo.
 	Interactive bool
-	// HistoryDir and HistoryKeep come from config.History and are passed to the helper with every request.
-	HistoryDir  string
-	HistoryKeep int
-	// Roots are extra directories the root side may change, on top of
-	// DefaultRoots: the nginx dirs, web root and log dirs from config. Build
-	// them with RootsFromPatterns. Passed to the helper with every request.
+	// Roots are configured directories (nginx dirs, web root; build them with
+	// RootsFromPatterns). They only add write roots inside the invoking user's
+	// home; DefaultRoots are always managed. Passed to the helper with every request.
 	Roots []string
+	// LogPatterns are the config's log path patterns. A pattern with a
+	// `{domain}` element below /var/log adds its directory as a write root.
+	LogPatterns []string
 	// OS is used for install hints in errors.
 	OS system.OSInfo
 }

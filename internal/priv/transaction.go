@@ -95,6 +95,11 @@ type Transaction struct {
 
 	// Snapshot extra paths that ops don't name directly (e.g. a directory removed recursively).
 	Snapshot []string `json:"snapshot,omitempty"`
+
+	// NoSnapshot skips saving the contents of directories removed recursively
+	// (e.g. a large web root). The entry is marked partial: that content can't
+	// be restored by a failed validation or a rollback.
+	NoSnapshot bool `json:"no_snapshot,omitempty"`
 }
 
 // NewTransaction starts a transaction with a label and summary.

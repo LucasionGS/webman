@@ -2,7 +2,6 @@ package cli
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -135,9 +134,9 @@ func (e *Env) runConfigEdit(cmd *cobra.Command, args []string) error {
 		return apperr.BadArg("Editing needs a terminal.").
 			WithHint("Change settings with `%s config set <KEY> <VALUE>`, or write them through `%s api config.set`.", e.Name, e.Name)
 	}
-	original, err := os.ReadFile(paths.ConfigFile)
+	original, err := config.ReadRaw(paths.ConfigFile)
 	if err != nil {
-		return apperr.Wrap(apperr.General, err, "Failed to read %s.", paths.ConfigFile)
+		return err
 	}
 
 	current := original
@@ -166,7 +165,7 @@ func (e *Env) runConfigEdit(cmd *cobra.Command, args []string) error {
 			}
 			return apperr.Failed("The config was not saved.").WithHint("Your edit was discarded and %s is unchanged.", paths.ConfigFile)
 		}
-		if err := writeFileAtomic(paths.ConfigFile, edited, 0o644); err != nil {
+		if err := config.SaveRaw(paths.ConfigFile, edited); err != nil {
 			return err
 		}
 		e.Print.Done("Saved %s.", paths.ConfigFile)
@@ -177,17 +176,4 @@ func (e *Env) runConfigEdit(cmd *cobra.Command, args []string) error {
 func (e *Env) runConfigPath(cmd *cobra.Command, args []string) error {
 	paths := config.ResolvePaths()
 	return e.Print.Result(paths, func() { fmt.Fprintln(e.Out, paths.Dir) })
-}
-
-// writeFileAtomic writes data next to path and renames it into place.
-func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, mode); err != nil {
-		return apperr.Wrap(apperr.General, err, "Failed to write %s.", path)
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return apperr.Wrap(apperr.General, err, "Failed to write %s.", path)
-	}
-	return nil
 }

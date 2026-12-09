@@ -40,7 +40,6 @@ var validators = map[string]func(key, value string) error{
 	"dns.ttl":             atLeast(1),
 	"db.history_limit":    atLeast(0),
 	"db.page_size":        atLeast(1),
-	"history.keep":        atLeast(1),
 	"nginx.naming":        contains("{domain}"),
 	"logs.access_pattern": contains("{domain}"),
 	"logs.error_pattern":  contains("{domain}"),

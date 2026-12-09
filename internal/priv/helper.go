@@ -22,7 +22,7 @@ const HelperCommand = "__priv"
 //
 // Everything in the request comes from the unprivileged caller and is
 // validated here: paths and roots by the policy, commands by the allowlist
-// and argument rules, the history dir by its ownership and mode.
+// and argument rules. History settings never come from the request.
 func ServeHelper(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer) int {
 	var mu sync.Mutex
 	enc := json.NewEncoder(stdout)
@@ -53,9 +53,8 @@ func ServeHelper(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer)
 	}
 
 	l := NewLocal(Options{
-		HistoryDir:  req.HistoryDir,
-		HistoryKeep: req.HistoryKeep,
 		Roots:       req.Roots,
+		LogPatterns: req.LogPatterns,
 		OS:          system.DetectOS(),
 	})
 	l.helper = true
@@ -66,10 +65,6 @@ func ServeHelper(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer)
 	}
 	if l.user == "" {
 		l.user = "root"
-	}
-	if req.HistoryDir == "" {
-		return fail(stdout, apperr.BadArg("No history directory is configured.").
-			WithHint("Set it with: webman config set history.dir /var/lib/webman/history"))
 	}
 
 	switch req.Kind {
