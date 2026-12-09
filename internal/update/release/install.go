@@ -113,6 +113,9 @@ func (c *Client) Install(ctx context.Context, rel *Release, platform, target str
 
 	sink.Step(fmt.Sprintf("Downloading webman %s for %s...", rel.Version(), platform))
 	sumsData, err := c.downloadBytes(ctx, sumsAsset, maxSumsSize)
+	if errors.Is(err, errNotFound) {
+		return nil, c.tagNotFound(rel.TagName)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -121,8 +124,9 @@ func (c *Client) Install(ctx context.Context, rel *Release, platform, target str
 		return nil, apperr.Wrap(apperr.General, err, "The release's %s file is invalid.", SumsAsset).WithDetail(err.Error())
 	}
 	want, ok := sums[asset.Name]
-	if !ok {
-		return nil, apperr.Failed("%s has no checksum for %s, so the download cannot be verified.", SumsAsset, asset.Name)
+	if !ok { // SHA256SUMS lists every binary the release workflow built
+		return nil, apperr.Failed("webman %s has no build for this platform (%s).", rel.Version(), platform).
+			WithHint("See %s.", textx.Safe(rel.HTMLURL))
 	}
 
 	tmp, err := os.CreateTemp(filepath.Dir(target), ".webman-update-*")
@@ -139,6 +143,10 @@ func (c *Client) Install(ctx context.Context, rel *Release, platform, target str
 
 	h := sha256.New()
 	err = c.download(ctx, asset, maxBinarySize, io.MultiWriter(tmp, h))
+	if errors.Is(err, errNotFound) {
+		err = apperr.Failed("webman %s has no build for this platform (%s).", rel.Version(), platform).
+			WithHint("See %s.", textx.Safe(rel.HTMLURL))
+	}
 	if err == nil {
 		err = tmp.Sync()
 	}
@@ -217,6 +225,9 @@ func (c *Client) download(ctx context.Context, a *Asset, limit int64, w io.Write
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return apperr.Wrap(apperr.General, errNotFound, "%s was not found (HTTP 404).", a.Name)
+	}
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		return statusError(resp, body)

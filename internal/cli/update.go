@@ -95,7 +95,7 @@ func newUpdateCmd(e *Env) *cobra.Command {
 func (e *Env) printUpdateCheck(c *update.CheckResult) {
 	e.Print.KeyValues([][2]string{
 		{"Current", c.Current},
-		{"Latest", fmt.Sprintf("%s (released %s)", c.Latest, c.PublishedAt.Local().Format("2006-01-02"))},
+		{"Latest", c.Latest + released(c)},
 		{"Release", c.URL},
 	})
 	switch {
@@ -110,16 +110,17 @@ func (e *Env) printUpdateCheck(c *update.CheckResult) {
 
 // printUpdatePreview prints `current → latest` and the start of the release notes.
 func (e *Env) printUpdatePreview(c *update.CheckResult) {
-	e.Print.Line("webman %s → %s (released %s)", c.Current, textx.Safe(c.Latest), c.PublishedAt.Local().Format("2006-01-02"))
+	e.Print.Line("webman %s → %s%s", c.Current, textx.Safe(c.Latest), released(c))
+	if strings.TrimSpace(c.Notes) == "" {
+		e.Print.Line("Release notes: %s", textx.Safe(c.URL))
+		return
+	}
 	var lines []string
 	for _, l := range strings.Split(strings.ReplaceAll(strings.TrimSpace(c.Notes), "\r\n", "\n"), "\n") {
 		if len(lines) == 0 && strings.TrimSpace(l) == "" {
 			continue
 		}
 		lines = append(lines, l)
-	}
-	if len(lines) == 0 {
-		return
 	}
 	more := len(lines) > notesPreviewLines
 	if more {
@@ -133,4 +134,12 @@ func (e *Env) printUpdatePreview(c *update.CheckResult) {
 		e.Print.Line("  ... (full notes: %s)", textx.Safe(c.URL))
 	}
 	e.Print.Line("")
+}
+
+// released returns " (released 2006-01-02)", or "" when the date is unknown.
+func released(c *update.CheckResult) string {
+	if c.PublishedAt == nil {
+		return ""
+	}
+	return " (released " + c.PublishedAt.Local().Format("2006-01-02") + ")"
 }

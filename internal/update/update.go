@@ -23,15 +23,16 @@ import (
 
 // CheckResult describes the current version and a release to compare it with.
 type CheckResult struct {
-	Current         string    `json:"current"`          // running version
-	Latest          string    `json:"latest"`           // the release's version (the target, when one was asked for)
-	Tag             string    `json:"tag"`              // the release's tag, e.g. v0.2.0
-	UpdateAvailable bool      `json:"update_available"` // Latest is newer than Current
-	Platform        string    `json:"platform"`         // e.g. linux_x64
-	PlatformBuild   bool      `json:"platform_build"`   // the release has a binary for Platform
-	URL             string    `json:"url"`              // release page
-	PublishedAt     time.Time `json:"published_at"`
-	Notes           string    `json:"notes"` // release notes (Markdown); untrusted text
+	Current         string     `json:"current"`                // running version
+	Latest          string     `json:"latest"`                 // the release's version (the target, when one was asked for)
+	Tag             string     `json:"tag"`                    // the release's tag, e.g. v0.2.0
+	UpdateAvailable bool       `json:"update_available"`       // Latest is newer than Current
+	Platform        string     `json:"platform"`               // e.g. linux_x64
+	PlatformBuild   bool       `json:"platform_build"`         // the release has a binary for Platform
+	URL             string     `json:"url"`                    // release page
+	PublishedAt     *time.Time `json:"published_at,omitempty"` // nil when the API was unavailable
+	Notes           string     `json:"notes"`                  // release notes (Markdown, untrusted text); "" when the API was unavailable
+	Source          string     `json:"source"`                 // "api", or "web" when looked up without the API (rate limit, or a given version)
 }
 
 // Compare reports how the release relates to the running version: -1 older, 0 same, 1 newer.
@@ -79,11 +80,12 @@ type Service struct {
 }
 
 // NewService creates the update service. The release source is the
-// compiled-in buildinfo.ReleaseAPI and buildinfo.ReleaseRepo.
+// compiled-in buildinfo.ReleaseAPI, ReleaseWeb and ReleaseRepo; the API
+// lookup uses `GITHUB_TOKEN`/`GH_TOKEN` when set.
 func NewService(exec priv.Executor) *Service {
 	return &Service{
 		exec:       exec,
-		client:     release.NewClient(),
+		client:     release.NewClient().FromEnvironment(),
 		current:    buildinfo.Version,
 		platform:   buildinfo.Platform(),
 		executable: release.Executable,
@@ -117,6 +119,9 @@ func (s *Service) resolve(ctx context.Context, version string) (*release.Release
 		if tag, err = release.NormalizeTag(version); err != nil {
 			return nil, nil, err
 		}
+		if err = s.client.Exists(ctx, tag); err != nil {
+			return nil, nil, err
+		}
 		rel, err = s.client.ByTag(ctx, tag)
 	}
 	if err != nil {
@@ -129,8 +134,11 @@ func (s *Service) resolve(ctx context.Context, version string) (*release.Release
 		Platform:      s.platform,
 		PlatformBuild: rel.Asset(release.AssetName(s.platform)) != nil,
 		URL:           rel.HTMLURL,
-		PublishedAt:   rel.PublishedAt,
 		Notes:         rel.Body,
+		Source:        rel.Source,
+	}
+	if !rel.PublishedAt.IsZero() {
+		res.PublishedAt = &rel.PublishedAt
 	}
 	res.UpdateAvailable = res.Compare() > 0
 	return rel, res, nil

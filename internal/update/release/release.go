@@ -17,6 +17,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -49,6 +50,7 @@ type Release struct {
 	Prerelease  bool      `json:"prerelease"`
 	PublishedAt time.Time `json:"published_at"`
 	Assets      []Asset   `json:"assets"`
+	Source      string    `json:"-"` // SourceAPI or SourceWeb
 }
 
 // Asset is one downloadable file of a release.
@@ -97,43 +99,69 @@ func (r *Release) BinaryAsset(platform string) (*Asset, error) {
 	return nil, e.WithHint("The release has no webman binaries.")
 }
 
-// Client talks to the GitHub releases API and downloads assets.
+// Release sources: where a Release's details came from.
+const (
+	SourceAPI = "api" // the GitHub API: version, notes, date and asset list
+	SourceWeb = "web" // github.com URLs only: tag and asset URLs, no notes or date
+)
+
+// Client looks up releases and downloads assets. The API is only used to
+// find the latest release (with notes); everything else uses the web URLs
+// under Web, which are outside the API's rate limit.
 type Client struct {
 	API       string // API base URL, e.g. https://api.github.com
+	Web       string // web base URL, e.g. https://github.com
 	Repo      string // owner/name
 	UserAgent string
-	HTTP      *http.Client
+	// Token is sent as `Authorization: Bearer` to the API (https only), never
+	// to downloads. Only the user side sets it, through FromEnvironment.
+	Token string
+	HTTP  *http.Client
+
+	transport *http.Transport
 }
 
-// NewClient returns a Client for the compiled-in buildinfo.ReleaseAPI and
-// buildinfo.ReleaseRepo.
+// NewClient returns a Client for the compiled-in buildinfo.ReleaseAPI,
+// ReleaseWeb and ReleaseRepo. It reads nothing from the environment: no
+// token and no proxy. The root helper only ever uses this.
 func NewClient() *Client {
-	return newClient(buildinfo.ReleaseAPI, buildinfo.ReleaseRepo)
+	return newClient(buildinfo.ReleaseAPI, buildinfo.ReleaseWeb, buildinfo.ReleaseRepo)
 }
 
-// newClient builds a Client with timeouts on every phase of a request. When
-// the API is https, downloads and their redirects must stay on https.
-func newClient(api, repo string) *Client {
-	transport := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
-		DialContext:           (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-		TLSHandshakeTimeout:   15 * time.Second,
-		ResponseHeaderTimeout: 30 * time.Second,
-		IdleConnTimeout:       60 * time.Second,
-		ForceAttemptHTTP2:     true,
+// FromEnvironment adds the caller's GitHub token (`GITHUB_TOKEN`, else
+// `GH_TOKEN`) and the standard proxy variables. For the user side only.
+func (c *Client) FromEnvironment() *Client {
+	c.Token = os.Getenv("GITHUB_TOKEN")
+	if c.Token == "" {
+		c.Token = os.Getenv("GH_TOKEN")
 	}
+	c.transport.Proxy = http.ProxyFromEnvironment
+	return c
+}
+
+// newClient builds a Client with timeouts on every phase of a request. A
+// redirect from an https URL must stay on https.
+func newClient(api, web, repo string) *Client {
 	c := &Client{
 		API:       strings.TrimRight(api, "/"),
+		Web:       strings.TrimRight(web, "/"),
 		Repo:      repo,
 		UserAgent: "webman/" + buildinfo.Version,
+		transport: &http.Transport{
+			DialContext:           (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+			TLSHandshakeTimeout:   15 * time.Second,
+			ResponseHeaderTimeout: 30 * time.Second,
+			IdleConnTimeout:       60 * time.Second,
+			ForceAttemptHTTP2:     true,
+		},
 	}
 	c.HTTP = &http.Client{
-		Transport: transport,
+		Transport: c.transport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 10 {
 				return errors.New("too many redirects")
 			}
-			if c.secure() && req.URL.Scheme != "https" {
+			if (c.secure() || via[0].URL.Scheme == "https") && req.URL.Scheme != "https" {
 				return fmt.Errorf("refusing redirect to insecure URL %s", req.URL.Redacted())
 			}
 			return nil
@@ -142,43 +170,147 @@ func newClient(api, repo string) *Client {
 	return c
 }
 
-// secure reports whether the API is https (every real build); test builds
-// pointed at a plain-http mock may then download over http too.
+// secure reports whether downloads must use https: true when either base is
+// https (every real build). Test builds pointed at plain-http mocks may use http.
 func (c *Client) secure() bool {
-	return strings.HasPrefix(c.API, "https://")
+	return strings.HasPrefix(c.API, "https://") || strings.HasPrefix(c.Web, "https://")
 }
 
-// ReleasesURL is the human release page of the repository.
+// ReleasesURL is the human release list of the repository.
 func (c *Client) ReleasesURL() string {
-	return "https://github.com/" + c.Repo + "/releases"
+	return c.Web + "/" + c.Repo + "/releases"
 }
 
-// Latest returns the latest published release (GitHub excludes drafts and prereleases).
+// noReleases is the error for a repository without published releases.
+func (c *Client) noReleases() error {
+	return apperr.Failed("No webman releases are published yet.").WithHint("See %s.", c.ReleasesURL())
+}
+
+// Latest returns the latest published release (GitHub excludes drafts and
+// prereleases). It asks the API first for the notes; when the API fails for
+// any reason other than "no releases" (rate limit, outage), it falls back to
+// the `releases/latest` redirect on the web, which has no notes.
 func (c *Client) Latest(ctx context.Context) (*Release, error) {
 	rel, err := c.getRelease(ctx, "/repos/"+c.Repo+"/releases/latest")
-	if errors.Is(err, errNotFound) {
-		return nil, apperr.Failed("No webman releases are published yet.").WithHint("See %s.", c.ReleasesURL())
+	switch {
+	case err == nil:
+		return rel, nil
+	case errors.Is(err, errNotFound):
+		return nil, c.noReleases()
+	case ctx.Err() != nil:
+		return nil, ctx.Err()
 	}
-	return rel, err
+	return c.webLatest(ctx)
 }
 
-// ByTag returns the release tagged tag (e.g. `v0.2.0`).
+// ByTag returns the release tagged tag (e.g. `v0.2.0`) built from the web
+// download URLs, without any network call. A tag that does not exist fails
+// when its SHA256SUMS is downloaded; use Exists to check up front.
 func (c *Client) ByTag(ctx context.Context, tag string) (*Release, error) {
 	if !ValidTag(tag) {
 		return nil, apperr.BadArg("Invalid release tag: %q.", tag).WithHint("Tags look like v0.2.0 or v0.2.0-rc.1.")
 	}
-	rel, err := c.getRelease(ctx, "/repos/"+c.Repo+"/releases/tags/"+url.PathEscape(tag))
-	if errors.Is(err, errNotFound) {
-		return nil, apperr.BadArg("webman %s was not found.", strings.TrimPrefix(tag, "v")).
-			WithHint("See the published versions at %s.", c.ReleasesURL())
+	base := c.Web + "/" + c.Repo + "/releases"
+	rel := &Release{TagName: tag, HTMLURL: base + "/tag/" + tag, Source: SourceWeb}
+	for _, name := range []string{AssetName("linux_x64"), AssetName("linux_arm64"), SumsAsset} { // the release workflow's assets
+		rel.Assets = append(rel.Assets, Asset{Name: name, DownloadURL: base + "/download/" + tag + "/" + name})
 	}
+	return rel, nil
+}
+
+// Exists checks that the release page of tag exists (HEAD, no API).
+func (c *Client) Exists(ctx context.Context, tag string) error {
+	rel, err := c.ByTag(ctx, tag)
+	if err != nil {
+		return err
+	}
+	resp, err := c.webRequest(ctx, http.MethodHead, rel.HTMLURL)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	switch {
+	case resp.StatusCode == http.StatusNotFound:
+		return c.tagNotFound(tag)
+	case resp.StatusCode >= 400:
+		return statusError(resp, nil)
+	}
+	return nil
+}
+
+// tagNotFound is the error for a release tag that does not exist.
+func (c *Client) tagNotFound(tag string) error {
+	return apperr.BadArg("webman %s was not found.", strings.TrimPrefix(tag, "v")).
+		WithHint("See the published versions at %s.", c.ReleasesURL())
+}
+
+// webLatest resolves the latest release from the `releases/latest` redirect.
+func (c *Client) webLatest(ctx context.Context) (*Release, error) {
+	resp, err := c.webRequest(ctx, http.MethodGet, c.Web+"/"+c.Repo+"/releases/latest")
 	if err != nil {
 		return nil, err
 	}
-	if rel.TagName != tag {
-		return nil, apperr.Failed("GitHub returned release %q when asked for %q.", textx.Safe(rel.TagName), tag)
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxJSONSize))
+	switch {
+	case resp.StatusCode == http.StatusNotFound:
+		return nil, c.noReleases()
+	case resp.StatusCode >= 400:
+		return nil, statusError(resp, nil)
+	case resp.StatusCode < 300:
+		return nil, c.noReleases() // no redirect: nothing published
 	}
-	return rel, nil
+
+	// Example:
+	// Location: https://github.com/LucasionGS/webman/releases/tag/v0.1.0
+	loc, err := resp.Location()
+	if err != nil {
+		return nil, c.noReleases()
+	}
+	prefix := "/" + c.Repo + "/releases/tag/"
+	rest, ok := strings.CutPrefix(loc.EscapedPath(), prefix)
+	if !ok {
+		return nil, c.noReleases() // e.g. a redirect to /releases when there are none
+	}
+	tag, err := url.PathUnescape(rest)
+	if err != nil || !ValidTag(tag) {
+		return nil, apperr.Failed("The latest release has an unexpected tag %q.", textx.Safe(rest)).
+			WithHint("Release tags must look like v0.2.0.")
+	}
+	return c.ByTag(ctx, tag)
+}
+
+// webRequest sends a request to a web URL without following redirects.
+func (c *Client) webRequest(ctx context.Context, method, u string) (*http.Response, error) {
+	ctx, cancel := context.WithTimeout(ctx, apiTimeout)
+	req, err := http.NewRequestWithContext(ctx, method, u, nil)
+	if err != nil {
+		cancel()
+		return nil, apperr.Wrap(apperr.General, err, "Invalid release URL %q.", u)
+	}
+	req.Header.Set("User-Agent", c.UserAgent)
+	noFollow := *c.HTTP
+	noFollow.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := noFollow.Do(req)
+	if err != nil {
+		err = c.netError(req, err) // before cancel, which would read as Ctrl+C
+		cancel()
+		return nil, err
+	}
+	resp.Body = cancelBody{resp.Body, cancel}
+	return resp, nil
+}
+
+// cancelBody releases a request's timeout context when its body is closed.
+type cancelBody struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (b cancelBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.cancel()
+	return err
 }
 
 // errNotFound is a 404 from the API; the caller rewords it.
@@ -194,6 +326,9 @@ func (c *Client) getRelease(ctx context.Context, path string) (*Release, error) 
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	if c.Token != "" && strings.HasPrefix(c.API, "https://") {
+		req.Header.Set("Authorization", "Bearer "+c.Token)
+	}
 	resp, err := c.do(req)
 	if err != nil {
 		return nil, err
@@ -220,6 +355,7 @@ func (c *Client) getRelease(ctx context.Context, path string) (*Release, error) 
 		return nil, apperr.Failed("The release has an unexpected tag %q.", textx.Safe(rel.TagName)).
 			WithHint("Release tags must look like v0.2.0.")
 	}
+	rel.Source = SourceAPI
 	return &rel, nil
 }
 

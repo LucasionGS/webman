@@ -21,6 +21,11 @@ var ReleaseRepo = "LucasionGS/webman"
 // point it at a mock server with `-X`; nothing at runtime can change it.
 var ReleaseAPI = "https://api.github.com"
 
+// ReleaseWeb is the GitHub web base URL. Release downloads and the
+// `releases/latest` redirect live here, outside the API's rate limit. Test
+// builds point it at a mock server with `-X`.
+var ReleaseWeb = "https://github.com"
+
 // Platform returns the platform string for the running binary, e.g.
 // `linux_x64` or `linux_arm64`.
 func Platform() string {
