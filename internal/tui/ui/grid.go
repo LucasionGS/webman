@@ -62,7 +62,7 @@ func (g *Grid) natural(c int) int {
 	w := lipgloss.Width(g.Cols[c].Title)
 	for _, r := range g.Rows {
 		if c < len(r) {
-			w = max(w, lipgloss.Width(r[c]))
+			w = max(w, lipgloss.Width(SafeStyled(r[c])))
 		}
 	}
 	if m := g.Cols[c].Max; m > 0 {
@@ -140,7 +140,7 @@ func (g *Grid) layout(width int) (first int, widths []int) {
 }
 
 func (g *Grid) cell(s string, w int, right bool) string {
-	s = Truncate(strings.ReplaceAll(s, "\n", "⏎"), w)
+	s = Truncate(SafeStyled(strings.ReplaceAll(s, "\n", "⏎")), w)
 	if right {
 		if n := w - lipgloss.Width(s); n > 0 {
 			return strings.Repeat(" ", n) + s

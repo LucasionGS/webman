@@ -6,6 +6,7 @@ import (
 
 	"charm.land/lipgloss/v2"
 	"github.com/LucasionGS/webman/internal/apperr"
+	"github.com/LucasionGS/webman/internal/textx"
 	"github.com/charmbracelet/x/ansi"
 )
 
@@ -28,6 +29,12 @@ func PadRight(s string, w int) string {
 	}
 	return s
 }
+
+// Safe makes untrusted plain text (log data, paths, user agents) printable: control characters become visible escapes.
+func Safe(s string) string { return textx.Safe(s) }
+
+// SafeStyled is Safe for text that may carry colour: SGR sequences pass, every other escape is neutralised.
+func SafeStyled(s string) string { return textx.SafeStyled(s) }
 
 // Plain removes ANSI styling from s.
 func Plain(s string) string { return ansi.Strip(s) }

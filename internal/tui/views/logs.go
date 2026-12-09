@@ -612,7 +612,7 @@ func (v *Logs) renderTail(width, height int) []string {
 func (v *Logs) entryLine(e logs.Entry, width int) string {
 	t := v.ctx.Theme
 	if !e.Parsed {
-		return t.Muted.Render(e.Raw)
+		return t.Muted.Render(ui.Safe(e.Raw))
 	}
 	when := t.Muted.Render(e.Time.Local().Format("15:04:05"))
 	if e.Kind == logs.Error {
@@ -621,7 +621,7 @@ func (v *Logs) entryLine(e logs.Entry, width int) string {
 		case "error", "crit", "alert", "emerg":
 			lvl = t.Error
 		}
-		return fmt.Sprintf("%s %s %s", when, lvl.Render(ui.PadRight(strings.ToUpper(e.Level), 6)), e.Message)
+		return fmt.Sprintf("%s %s %s", when, lvl.Render(ui.PadRight(strings.ToUpper(e.Level), 6)), ui.Safe(e.Message))
 	}
 	st := ui.ToneStyle(t, ui.ToneNormal)
 	switch {
@@ -634,11 +634,11 @@ func (v *Logs) entryLine(e logs.Entry, width int) string {
 	case e.Status >= 200:
 		st = t.OK
 	}
-	line := fmt.Sprintf("%s %s %s %s", when, st.Render(fmt.Sprint(e.Status)), ui.PadRight(e.Method, 6), e.Path)
+	line := fmt.Sprintf("%s %s %s %s", when, st.Render(fmt.Sprint(e.Status)), ui.PadRight(ui.Safe(e.Method), 6), ui.Safe(e.Path))
 	if e.Query != "" {
-		line += t.Muted.Render("?" + e.Query)
+		line += t.Muted.Render("?" + ui.Safe(e.Query))
 	}
-	if ip := ui.PadRight(e.RemoteAddr, 15); width > 70 {
+	if ip := ui.PadRight(ui.Safe(e.RemoteAddr), 15); width > 70 {
 		pad := max(0, width-ui.PlainWidth(line)-17)
 		line += strings.Repeat(" ", pad) + "  " + t.Muted.Render(ip)
 	}
@@ -720,7 +720,7 @@ func (v *Logs) renderStats(width, height int) []string {
 		}
 		section(g.title)
 		for _, c := range rows {
-			out = append(out, ui.Truncate(fmt.Sprintf("  %7d  %5.1f%%  %s", c.Count, c.Percent, c.Key), width))
+			out = append(out, ui.Truncate(fmt.Sprintf("  %7d  %5.1f%%  %s", c.Count, c.Percent, ui.Safe(c.Key)), width))
 		}
 	}
 	if s.Truncated {

@@ -11,6 +11,7 @@ import (
 
 	"github.com/LucasionGS/webman/internal/progress"
 	"github.com/LucasionGS/webman/internal/system"
+	"github.com/LucasionGS/webman/internal/textx"
 )
 
 // Printer renders command output.
@@ -104,7 +105,11 @@ func (p *Printer) Table(headers []string, rows [][]string) {
 	}
 	fmt.Fprintln(tw, strings.Join(upper, "\t"))
 	for _, r := range rows {
-		fmt.Fprintln(tw, strings.Join(r, "\t"))
+		safe := make([]string, len(r))
+		for i, cell := range r {
+			safe[i] = textx.Safe(cell) // cells may hold request data; never let it reach the terminal raw
+		}
+		fmt.Fprintln(tw, strings.Join(safe, "\t"))
 	}
 	_ = tw.Flush()
 }
@@ -116,7 +121,7 @@ func (p *Printer) KeyValues(pairs [][2]string) {
 	}
 	tw := tabwriter.NewWriter(p.Out, 0, 0, 2, ' ', 0)
 	for _, kv := range pairs {
-		fmt.Fprintf(tw, "%s:\t%s\n", kv[0], kv[1])
+		fmt.Fprintf(tw, "%s:\t%s\n", kv[0], textx.Safe(kv[1]))
 	}
 	_ = tw.Flush()
 }

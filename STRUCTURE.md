@@ -9,6 +9,7 @@ cmd/webman/main.go          entry: argv[0] name, signal ctx, panic guard, cli.Ex
 templates/                  built-in templates, embedded (embed.go exports FS); one dir per template
 internal/
   buildinfo/                Version + DefaultTemplateRepo (set with -ldflags -X), Platform()
+  textx/                    Safe/SafeStyled: make untrusted text safe to print to a terminal
   apperr/                   error model: *Error{Code 1-5, Message, Hint, Detail}
   progress/                 progress.Sink for long operations (steps + tool output lines)
   config/                   Config (config.yaml), Credentials (credentials.yaml, 0600), Paths, Defaults, key get/set
@@ -43,7 +44,7 @@ cli, tui, api ──► app ──► domain packages ──► priv, history, s
 
 | Package | May import (internal) |
 |---|---|
-| apperr, progress, buildinfo | nothing internal |
+| apperr, progress, buildinfo, textx | nothing internal |
 | config | apperr, buildinfo |
 | system | config, apperr, progress |
 | history | apperr (must NOT import priv; commands are stored as argv) |
@@ -60,6 +61,7 @@ cli, tui, api ──► app ──► domain packages ──► priv, history, s
 - Domain packages never import each other (except `webserver` for `Site`, and `nginx/parser`). Workflows that span services live in `app`.
 - Domain packages never import `cli`, `tui`, `api` or `app`.
 - `cli`/`tui` never touch files, sudo, nginx or SQL directly. They call `App` services and `App` workflow methods.
+- Untrusted text (log fields, DB cells, remote data) goes through `textx.Safe` before it reaches a terminal; `--json` output stays raw.
 - `cli`, `tui` and `app` never name a concrete DNS provider or DB engine. They use `dns.Service`/`dns.Capabilities` and `db.Service`/`db.Capabilities`.
 
 ## Where does new X go?

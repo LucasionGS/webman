@@ -10,6 +10,7 @@ import (
 
 	"github.com/LucasionGS/webman/internal/apperr"
 	"github.com/LucasionGS/webman/internal/logs"
+	"github.com/LucasionGS/webman/internal/textx"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 )
@@ -119,7 +120,7 @@ func newLogCmd(e *Env) *cobra.Command {
 				w := bufio.NewWriter(e.Out)
 				defer w.Flush()
 				for _, en := range entries {
-					fmt.Fprintln(w, en.Raw)
+					fmt.Fprintln(w, textx.Safe(en.Raw))
 				}
 			})
 		},
@@ -185,7 +186,7 @@ func (e *Env) followLog(ctx context.Context, svc *logs.Service, site string, q l
 		if e.Print.JSON {
 			return e.Print.JSONLine(en)
 		}
-		fmt.Fprintln(w, en.Raw)
+		fmt.Fprintln(w, textx.Safe(en.Raw))
 		return w.Flush()
 	}
 	if q.Limit != 0 {
