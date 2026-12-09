@@ -49,9 +49,18 @@ download() {
   fi
 }
 
-# Runs a command as root when the install dir isn't writable.
+# Prints the install dir, or its nearest existing parent when it doesn't exist yet.
+existing_dir() {
+  local DIR="$INSTALL_DIR"
+  while [[ ! -d "$DIR" && "$DIR" != "/" ]]; do
+    DIR="$(dirname "$DIR")"
+  done
+  echo "$DIR"
+}
+
+# Runs a command as root when the install dir (or the parent it will be created in) isn't writable.
 as_installer() {
-  if [[ -w "$INSTALL_DIR" ]]; then
+  if [[ -w "$(existing_dir)" ]]; then
     "$@"
   elif [[ "$(id -u)" -eq 0 ]]; then
     "$@"
