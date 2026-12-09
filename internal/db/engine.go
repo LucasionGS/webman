@@ -41,6 +41,9 @@ type Capabilities struct {
 	Placeholder string   `json:"placeholder"` // "?" or "$1"
 	Privileges  []string `json:"privileges"`  // grantable privilege names, e.g. ["ALL", "SELECT", ...]
 	UserHosts   bool     `json:"user_hosts"`  // users are user@host pairs (MySQL) rather than plain names
+
+	MaxDatabaseName int `json:"max_database_name"` // longest database name in characters; 0 = no limit
+	MaxUserName     int `json:"max_user_name"`     // longest user name in characters; 0 = no limit
 }
 
 // EngineInfo describes a registered engine.

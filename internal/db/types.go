@@ -65,7 +65,8 @@ type Table struct {
 	Engine    string `json:"engine"` // storage engine, e.g. "InnoDB"
 	Rows      int64  `json:"rows"`   // estimate
 	SizeBytes int64  `json:"size_bytes"`
-	HasKey    bool   `json:"has_key"` // has a primary or NOT NULL unique key (row editing allowed)
+	Collation string `json:"collation,omitempty"` // default collation, e.g. "utf8mb4_unicode_ci"; "" for views
+	HasKey    bool   `json:"has_key"`             // has a primary or NOT NULL unique key (row editing allowed)
 }
 
 // Column is one table column.
@@ -86,7 +87,16 @@ type TableSchema struct {
 	Columns    []Column   `json:"columns"`
 	PrimaryKey []string   `json:"primary_key"` // empty when none
 	UniqueKeys [][]string `json:"unique_keys"` // NOT NULL unique keys only (usable as row keys)
+	Indexes    []Index    `json:"indexes"`     // every index, including the primary key
 	CreateSQL  string     `json:"create_sql,omitempty"`
+}
+
+// Index is one table index.
+type Index struct {
+	Name    string   `json:"name"`
+	Columns []string `json:"columns"` // in index order
+	Unique  bool     `json:"unique"`
+	Primary bool     `json:"primary"`
 }
 
 // RowKey returns the column set used to identify rows: the primary key, else the first usable unique key, else nil.
@@ -167,8 +177,10 @@ type Statement struct {
 
 // ExecResult is the outcome of Exec.
 type ExecResult struct {
-	RowsAffected int64 `json:"rows_affected"`
-	LastInsertID int64 `json:"last_insert_id"`
+	RowsAffected int64  `json:"rows_affected"`
+	LastInsertID int64  `json:"last_insert_id"`
+	SQL          string `json:"sql,omitempty"`     // the statement that ran (filled by Service.ApplyChange)
+	Preview      string `json:"preview,omitempty"` // SQL with literals inlined, for display only
 }
 
 // DatabaseOptions tune CreateDatabase. "" = engine default (utf8mb4 / utf8mb4_unicode_ci for MariaDB).
@@ -181,6 +193,14 @@ type DatabaseOptions struct {
 type User struct {
 	Name string `json:"name"`
 	Host string `json:"host,omitempty"` // e.g. "localhost", "%"
+}
+
+// NewPassword is the result of creating a user or changing a password. The
+// password is shown once and never stored by webman.
+type NewPassword struct {
+	User      User   `json:"user"`
+	Password  string `json:"password"`
+	Generated bool   `json:"generated"` // the password was generated, not given
 }
 
 // GrantSpec grants or revokes privileges on a database.

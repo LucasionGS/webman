@@ -121,6 +121,5 @@ func (a *App) SaveCredentials() error {
 
 // Close releases open resources (database connections).
 func (a *App) Close() error {
-	// TODO(builder): return a.DB.Close() once db.Service.Close is implemented.
-	return nil
+	return a.DB.Close()
 }
