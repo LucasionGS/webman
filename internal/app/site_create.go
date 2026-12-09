@@ -153,24 +153,7 @@ func uniqueDirs(paths ...string) []string {
 	return out
 }
 
-// notImplemented runs fn and reports whether the service behind it is still a
-// skeleton stub (it panics with "not implemented"). Any other panic is re-raised.
-func notImplemented(fn func()) (stub bool) {
-	defer func() {
-		if r := recover(); r != nil {
-			if msg, ok := r.(string); ok && msg == "not implemented" {
-				stub = true
-				return
-			}
-			panic(r)
-		}
-	}()
-	fn()
-	return false
-}
-
-// createSiteDNS upserts the A records before the vhost exists. A failing
-// provider stops creation; a provider that is not available yet only warns.
+// createSiteDNS upserts the A records before the vhost exists. A failing provider stops creation.
 func (a *App) createSiteDNS(ctx context.Context, req CreateSiteRequest, rc *templates.RenderContext, res *CreateSiteResult, sink progress.Sink) error {
 	if !a.DNS.Enabled() {
 		return apperr.BadArg("No DNS provider is configured.").WithHint("Set one with `webman config set dns.provider cloudflare`, or leave out --dns.")
@@ -178,12 +161,7 @@ func (a *App) createSiteDNS(ctx context.Context, req CreateSiteRequest, rc *temp
 	names := append([]string{req.Domain}, rc.Aliases...)
 	for _, name := range names {
 		sink.Step(fmt.Sprintf("Creating DNS record for %s...", name))
-		var change *dns.ChangeResult
-		var err error
-		if notImplemented(func() { change, err = a.DNS.Upsert(ctx, dns.CreateRequest{Name: name, Proxied: req.Proxied}) }) {
-			res.Warnings = append(res.Warnings, "DNS records are not available yet, so --dns was skipped.")
-			return nil
-		}
+		change, err := a.DNS.Upsert(ctx, dns.CreateRequest{Name: name, Proxied: req.Proxied})
 		if err != nil {
 			return err
 		}
@@ -197,12 +175,7 @@ func (a *App) createSiteDNS(ctx context.Context, req CreateSiteRequest, rc *temp
 // createSiteCert issues the certificate; any failure is a warning because the site already exists.
 func (a *App) createSiteCert(ctx context.Context, req CreateSiteRequest, res *CreateSiteResult, sink progress.Sink) {
 	sink.Step(fmt.Sprintf("Issuing a certificate for %s...", req.Domain))
-	var cert *certs.Cert
-	var err error
-	if notImplemented(func() { cert, err = a.Certs.Issue(ctx, certs.IssueRequest{Site: req.Domain}, sink) }) {
-		res.Warnings = append(res.Warnings, "Certificates are not available yet, so --cert was skipped.")
-		return
-	}
+	cert, err := a.Certs.Issue(ctx, certs.IssueRequest{Site: req.Domain}, sink)
 	if err != nil {
 		res.Warnings = append(res.Warnings, fmt.Sprintf("The site was created, but the certificate failed: %s Retry with `webman cert issue %s`.", apperr.From(err).Message, req.Domain))
 		return
@@ -218,17 +191,13 @@ func (a *App) initSite(ctx context.Context, t *templates.Template, rc *templates
 	provisioned := false
 	if t.Database != nil && t.Database.Create {
 		sink.Step("Creating the project database...")
-		var p *db.Provisioned
-		var err error
-		if notImplemented(func() { p, err = a.DB.Provision(ctx, db.ProvisionRequest{Name: dbName(rc.Domain)}) }) {
-			res.Warnings = append(res.Warnings, "Database provisioning is not available yet, so no database was created. Create one by hand and put its credentials in the project's config.")
-		} else if err != nil {
+		p, err := a.DB.Provision(ctx, db.ProvisionRequest{Name: dbName(rc.Domain)})
+		if err != nil {
 			return a.initFailed(err, rc.Domain)
-		} else {
-			res.Database = p
-			rc.DB = &templates.DBInfo{Engine: p.Engine, Name: p.Name, User: p.User, Password: p.Password, Host: p.Server, Port: p.Port, Socket: p.Socket}
-			provisioned = true
 		}
+		res.Database = p
+		rc.DB = &templates.DBInfo{Engine: p.Engine, Name: p.Name, User: p.User, Password: p.Password, Host: p.Server, Port: p.Port, Socket: p.Socket}
+		provisioned = true
 	}
 	if err := a.Templates.RunInit(ctx, t, rc, sink); err != nil {
 		return a.initFailed(err, rc.Domain)
