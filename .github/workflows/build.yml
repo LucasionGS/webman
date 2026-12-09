@@ -11,9 +11,9 @@ jobs:
     name: Build, vet, test and e2e
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
 
@@ -29,12 +29,12 @@ jobs:
       - name: End-to-end test in a Debian container
         run: docker/run.sh "$(cat docker/e2e.sh)"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: webman-linux_x64
           path: dist/linux_x64/bin/
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: webman-linux_arm64
           path: dist/linux_arm64/bin/
