@@ -28,6 +28,9 @@ type vhostOptions struct {
 	HTTP2On  bool     // nginx >= 1.25.1: `http2 on;` instead of `listen ... http2`
 	Options  bool     // include OptionsSSLFile
 	DHParam  bool     // add ssl_dhparam DHParamFile
+	// Inherited is the site's effective ssl_certificate when no server block sets one itself (from an
+	// include or the parent context); "" = none.
+	Inherited string
 }
 
 // vhostEdit is the result of editVhost.
@@ -78,14 +81,73 @@ func matchesCert(server *parser.Directive, domains []string) bool {
 	return false
 }
 
-// isRedirectServer reports whether the block only sends visitors to https (its own `return 30x https://...`).
+// isHTTPSRedirect reports whether a `return` sends the visitor to https.
+func isHTTPSRedirect(d *parser.Directive) bool {
+	return d.Name == "return" && strings.HasPrefix(d.Arg(1), "https://") && slices.Contains([]string{"301", "302", "307", "308"}, d.Arg(0))
+}
+
+// isRedirectServer reports whether the block only sends visitors to https: its meaningful children are
+// listen/server_name/logs, `return 30x https://...` (also inside `if` blocks, as certbot writes them),
+// `return 4xx`, and the ACME challenge location. At least one of them must be a redirect.
 func isRedirectServer(server *parser.Directive) bool {
+	redirects := false
 	for _, d := range parser.Directives(server.Block.Children) {
-		if d.Name == "return" && strings.HasPrefix(d.Arg(1), "https://") && slices.Contains([]string{"301", "302", "307", "308"}, d.Arg(0)) {
+		switch d.Name {
+		case "listen", "server_name", "access_log", "error_log":
+		case "return":
+			switch {
+			case isHTTPSRedirect(d):
+				redirects = true
+			case len(d.Arg(0)) == 3 && d.Arg(0)[0] == '4':
+			default:
+				return false
+			}
+		case "if":
+			if d.Block == nil {
+				return false
+			}
+			inner := parser.Directives(d.Block.Children)
+			if len(inner) == 0 {
+				return false
+			}
+			for _, c := range inner {
+				if !isHTTPSRedirect(c) {
+					return false
+				}
+			}
+			redirects = true
+		case "location":
+			if d.Arg(0) != "^~" || !strings.HasPrefix(d.Arg(1), "/.well-known/acme-challenge") {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return redirects
+}
+
+// terminatesTLS reports whether a server block has its own certificate or a TLS listener.
+func terminatesTLS(server *parser.Directive) bool {
+	if server.Child("ssl_certificate") != nil {
+		return true
+	}
+	for _, d := range parser.Directives(server.Block.Children) {
+		if d.Name == "listen" && len(d.Args) > 0 && (listenPort(d.Arg(0)) == 443 || hasArg(d, "ssl")) {
 			return true
 		}
 	}
 	return false
+}
+
+// allIn reports whether every name is in set (and there is at least one).
+func allIn(names []string, set map[string]bool) bool {
+	for _, n := range names {
+		if !set[strings.ToLower(n)] {
+			return false
+		}
+	}
+	return len(names) > 0
 }
 
 // listenPort returns the port of a listen address ("80", "[::]:80", "1.2.3.4:443"); 0 for unix sockets and unknown forms.
@@ -151,13 +213,21 @@ func editVhost(name string, src []byte, o vhostOptions) (*vhostEdit, error) {
 	ed := parser.NewEditor(f)
 	res := &vhostEdit{}
 	matched := 0
+	tlsNames := map[string]bool{} // names some block of the file already serves over TLS
+	for _, server := range f.ServerBlocks() {
+		if terminatesTLS(server) && matchesCert(server, o.Domains) {
+			for _, n := range serverNames(server) {
+				tlsNames[strings.ToLower(n)] = true
+			}
+		}
+	}
 	for _, server := range f.ServerBlocks() {
 		if !matchesCert(server, o.Domains) {
 			continue
 		}
 		matched++
-		if isRedirectServer(server) {
-			continue
+		if isRedirectServer(server) || (!terminatesTLS(server) && allIn(serverNames(server), tlsNames)) {
+			continue // the HTTP side of a TLS block that is already there
 		}
 		label := strings.Join(serverNames(server), " ")
 
@@ -177,6 +247,9 @@ func editVhost(name string, src []byte, o vhostOptions) (*vhostEdit, error) {
 			continue
 		}
 
+		if o.Inherited == o.certPath() && terminatesTLS(server) {
+			continue // the certificate comes in through an include and is already ours
+		}
 		var listens, http80 []*parser.Directive
 		has443, hasV6 := false, false
 		for _, d := range parser.Directives(server.Block.Children) {
@@ -198,6 +271,12 @@ func editVhost(name string, src []byte, o vhostOptions) (*vhostEdit, error) {
 
 		var lines []string // inserted after the last listen (or at the end of the block)
 		redirect := o.Redirect && (len(http80) > 0 || len(listens) == 0)
+		if has443 && redirect {
+			// Already listening on 443: the port 80 listeners move to the redirect server.
+			for _, d := range http80 {
+				ed.Remove(d)
+			}
+		}
 		if !has443 {
 			switch {
 			case redirect && len(http80) > 0:
@@ -230,13 +309,29 @@ func editVhost(name string, src []byte, o vhostOptions) (*vhostEdit, error) {
 		if o.DHParam {
 			lines = append(lines, "ssl_dhparam "+DHParamFile+"; "+Marker)
 		}
+		inherited := ""
+		if o.Inherited != "" && o.Inherited != o.certPath() && has443 {
+			inherited = o.Inherited
+		}
 		text := strings.Join(lines, "\n")
-		if len(listens) > 0 {
-			ed.InsertAfter(listens[len(listens)-1], text)
+		var anchors []*parser.Directive // listens that stay in the block
+		for _, d := range listens {
+			if !(has443 && redirect && slices.Contains(http80, d)) {
+				anchors = append(anchors, d)
+			}
+		}
+		if len(anchors) > 0 {
+			ed.InsertAfter(anchors[len(anchors)-1], text)
 		} else {
 			ed.Append(server.Block, text)
 		}
 		res.Changes = append(res.Changes, fmt.Sprintf("Added TLS with certificate %s to %s.", o.Lineage, label))
+		switch {
+		case inherited != "" && server.Child("include") != nil:
+			res.Changes = append(res.Changes, fmt.Sprintf("Warning: %s includes a file that sets ssl_certificate %s; the new certificate was added next to it. Remove the old one by hand.", label, inherited))
+		case inherited != "":
+			res.Changes = append(res.Changes, fmt.Sprintf("Overrode the certificate %s that %s inherited.", inherited, label))
+		}
 
 		if redirect {
 			ed.InsertAfter(server, redirectServer(f, server, http80, o))

@@ -58,6 +58,7 @@ func newDNSCmd(e *Env) *cobra.Command {
 		Content string
 		Type    string
 		TTL     int
+		Replace bool
 		Proxied bool // only used when --proxied was passed (boolFlagChanged)
 	}
 	var createCmd *cobra.Command
@@ -65,7 +66,7 @@ func newDNSCmd(e *Env) *cobra.Command {
 		if create.IP != "" && create.Content != "" && create.IP != create.Content {
 			return apperr.BadArg("--ip and --content differ.").WithHint("Use one of them: --ip for A and AAAA records, --content for any type.").WithUsage()
 		}
-		req := dns.CreateRequest{Name: args[0], Type: create.Type, Content: create.Content, TTL: create.TTL}
+		req := dns.CreateRequest{Name: args[0], Type: create.Type, Content: create.Content, TTL: create.TTL, Replace: create.Replace}
 		if req.Content == "" {
 			req.Content = create.IP
 		}
@@ -87,6 +88,7 @@ func newDNSCmd(e *Env) *cobra.Command {
 	f.StringVar(&create.Content, "content", "", "Record `CONTENT` for any type (a CNAME target, TXT text...)")
 	f.StringVarP(&create.Type, "type", "t", "", "Record `TYPE` (A, AAAA, CNAME, TXT)")
 	f.IntVar(&create.TTL, "ttl", 0, "`SECONDS` (default from config)")
+	f.BoolVar(&create.Replace, "replace", false, "Take over several existing records of this name and type")
 	f.BoolVarP(&create.Proxied, "proxied", "p", false, "Proxy the record (when the provider supports it)")
 
 	var del struct{ Type string }

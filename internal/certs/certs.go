@@ -541,13 +541,14 @@ func (s *Service) Install(ctx context.Context, req InstallRequest, sink progress
 		return nil, err
 	}
 	edit, err := editVhost(site.Name, src, vhostOptions{
-		Lineage:  cert.Name,
-		Domains:  cert.Domains,
-		Redirect: !req.NoRedirect,
-		Webroot:  req.Webroot,
-		HTTP2On:  s.http2Directive(ctx),
-		Options:  s.exists(ctx, OptionsSSLFile),
-		DHParam:  s.exists(ctx, DHParamFile),
+		Lineage:   cert.Name,
+		Domains:   cert.Domains,
+		Redirect:  !req.NoRedirect,
+		Webroot:   req.Webroot,
+		HTTP2On:   s.http2Directive(ctx),
+		Options:   s.exists(ctx, OptionsSSLFile),
+		DHParam:   s.exists(ctx, DHParamFile),
+		Inherited: site.SSLCertificate,
 	})
 	if err != nil {
 		return nil, err

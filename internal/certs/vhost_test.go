@@ -1,6 +1,7 @@
 package certs
 
 import (
+	"os"
 	"strings"
 	"testing"
 
@@ -220,5 +221,75 @@ func TestCoveredBy(t *testing.T) {
 		if got := coveredBy(tt.cert, tt.name); got != tt.want {
 			t.Errorf("coveredBy(%q, %q) = %v", tt.cert, tt.name, got)
 		}
+	}
+}
+
+// certbotVhost is the layout `certbot --nginx` produces (a copy of the parser's testdata).
+func certbotVhost(t *testing.T) string {
+	t.Helper()
+	data, err := os.ReadFile("../nginx/parser/testdata/vhosts/certbot.conf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func TestEditVhostCertbotLayoutSameLineage(t *testing.T) {
+	src := certbotVhost(t)
+	o := vhostOptions{Lineage: "blog.example.com", Domains: []string{"blog.example.com", "www.blog.example.com"}, Redirect: true, HTTP2On: true}
+	res := mustEdit(t, src, o)
+	if res.Changed || string(res.Content) != src {
+		t.Fatalf("certbot's own layout was changed: %v\n%s", res.Changes, res.Content)
+	}
+}
+
+func TestEditVhostCertbotLayoutOtherLineage(t *testing.T) {
+	src := certbotVhost(t)
+	o := vhostOptions{Lineage: "blog2", Domains: []string{"blog.example.com", "www.blog.example.com"}, Redirect: true, HTTP2On: true}
+	res := mustEdit(t, src, o)
+	if !res.Changed || res.Redirect || len(res.Changes) != 1 || !strings.Contains(res.Changes[0], "Replaced") {
+		t.Fatalf("changes = %v redirect = %v", res.Changes, res.Redirect)
+	}
+	out := string(res.Content)
+	contains(t, out, "live/blog2/fullchain.pem", "live/blog2/privkey.pem", "if ($host = blog.example.com)")
+	if strings.Contains(out, "live/blog.example.com/") || strings.Count(out, "server {") != 2 || strings.Count(out, "listen 443") != 1 {
+		t.Errorf("unexpected layout:\n%s", out)
+	}
+}
+
+func TestEditVhostHTTPBlockServedElsewhere(t *testing.T) {
+	// A plain HTTP block for names that another block already serves over TLS is the HTTP side, not a new site.
+	src := "server {\n    listen 443 ssl;\n    ssl_certificate /x.pem;\n    ssl_certificate_key /x.key;\n    server_name a.test;\n}\nserver {\n    listen 80;\n    server_name a.test;\n    root /var/www;\n}\n"
+	o := vhostOptions{Lineage: "a.test", Domains: []string{"a.test"}, Redirect: true, HTTP2On: true}
+	res := mustEdit(t, src, o)
+	if len(serverBlocks(t, res.Content)) != 2 || res.Redirect || strings.Count(string(res.Content), "listen 443") != 1 {
+		t.Errorf("duplicated blocks:\n%s", res.Content)
+	}
+}
+
+func TestEditVhostListens443WithoutOwnCertificate(t *testing.T) {
+	src := "server {\n    listen 80;\n    listen 443 ssl;\n    include snippets/snakeoil.conf;\n    server_name a.test;\n}\n"
+	o := vhostOptions{Lineage: "a.test", Domains: []string{"a.test"}, Redirect: true, HTTP2On: true, Inherited: "/etc/ssl/certs/ssl-cert-snakeoil.pem"}
+	res := mustEdit(t, src, o)
+	blocks := serverBlocks(t, res.Content)
+	if len(blocks) != 2 || !res.Redirect {
+		t.Fatalf("blocks = %d redirect = %v:\n%s", len(blocks), res.Redirect, res.Content)
+	}
+	if got := strings.Join(listens(blocks[0]), "|"); got != "443 ssl" {
+		t.Errorf("TLS block listens = %s, want the :80 listener moved out", got)
+	}
+	if got := strings.Join(listens(blocks[1]), "|"); got != "80" {
+		t.Errorf("redirect listens = %s", got)
+	}
+	contains(t, string(res.Content), "ssl_certificate /etc/letsencrypt/live/a.test/fullchain.pem;")
+	if !strings.Contains(strings.Join(res.Changes, "\n"), "Warning: a.test includes a file that sets ssl_certificate") {
+		t.Errorf("no warning about the included certificate: %v", res.Changes)
+	}
+
+	// Inherited from http{} instead: the local lines override it.
+	src = "server {\n    listen 80;\n    listen 443 ssl;\n    server_name a.test;\n}\n"
+	res = mustEdit(t, src, o)
+	if !strings.Contains(strings.Join(res.Changes, "\n"), "Overrode the certificate") {
+		t.Errorf("changes = %v", res.Changes)
 	}
 }

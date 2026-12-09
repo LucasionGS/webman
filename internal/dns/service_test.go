@@ -242,3 +242,46 @@ func TestNotConfigured(t *testing.T) {
 		t.Errorf("capabilities = %+v, want zero", c)
 	}
 }
+
+func TestUpsertSeveralRecordsNeedsReplace(t *testing.T) {
+	s, f := newTestService(t, fullCaps)
+	ctx := context.Background()
+	f.records = []Record{
+		{ID: "a", Zone: "example.com", Type: TypeA, Name: "app.example.com", Content: "1.1.1.1", TTL: 1},
+		{ID: "b", Zone: "example.com", Type: TypeA, Name: "app.example.com", Content: "2.2.2.2", TTL: 1},
+	}
+	_, err := s.Upsert(ctx, CreateRequest{Name: "app.example.com", Content: "9.9.9.9"})
+	if ae := apperr.As(err); ae == nil || ae.Code != apperr.BadArgs || !strings.Contains(ae.Message, "1.1.1.1") || !strings.Contains(ae.Message, "2.2.2.2") {
+		t.Fatalf("error = %v, want BadArgs listing both records", err)
+	}
+	if len(f.records) != 2 || f.records[0].Content != "1.1.1.1" {
+		t.Errorf("records changed despite the refusal: %+v", f.records)
+	}
+	res, err := s.Upsert(ctx, CreateRequest{Name: "app.example.com", Content: "9.9.9.9", Replace: true})
+	if err != nil || res.Action != "updated" {
+		t.Fatalf("replace = %+v, %v", res, err)
+	}
+	if len(f.records) != 1 || f.records[0].Content != "9.9.9.9" {
+		t.Errorf("records = %+v, want one record with the new content", f.records)
+	}
+}
+
+func TestConflicts(t *testing.T) {
+	s, f := newTestService(t, fullCaps)
+	ctx := context.Background()
+	f.records = []Record{
+		{ID: "a", Zone: "example.com", Type: TypeA, Name: "prod.example.com", Content: "1.1.1.1", TTL: 1},
+		{ID: "b", Zone: "example.com", Type: TypeA, Name: "same.example.com", Content: "203.0.113.7", TTL: 1},
+		{ID: "c", Zone: "example.com", Type: TypeAAAA, Name: "v6.example.com", Content: "2001:db8::1", TTL: 1},
+	}
+	tests := []struct {
+		name string
+		want int
+	}{{"prod.example.com", 1}, {"same.example.com", 0}, {"new.example.com", 0}, {"v6.example.com", 0}}
+	for _, tt := range tests {
+		got, err := s.Conflicts(ctx, CreateRequest{Name: tt.name})
+		if err != nil || len(got) != tt.want {
+			t.Errorf("Conflicts(%s) = %+v, %v; want %d", tt.name, got, err, tt.want)
+		}
+	}
+}

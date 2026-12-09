@@ -26,8 +26,10 @@ type CreateSiteRequest struct {
 	Init     bool              `json:"init"`               // create root, copy files/, run init steps, provision DB
 	Cert     bool              `json:"cert"`               // issue a certificate after creating
 	DNS      bool              `json:"dns"`                // upsert an A record first
-	Enable   bool              `json:"enable"`
-	Proxied  *bool             `json:"proxied,omitempty"` // DNS proxied flag; nil = config default
+	// DNSOverwrite lets --dns replace an existing record that points somewhere else. Without it that is refused.
+	DNSOverwrite bool  `json:"dns_overwrite,omitempty"`
+	Enable       bool  `json:"enable"`
+	Proxied      *bool `json:"proxied,omitempty"` // DNS proxied flag; nil = config default
 }
 
 // CreateSiteResult reports every step of CreateSite.
@@ -159,9 +161,31 @@ func (a *App) createSiteDNS(ctx context.Context, req CreateSiteRequest, rc *temp
 		return apperr.BadArg("No DNS provider is configured.").WithHint("Set one with `webman config set dns.provider cloudflare`, or leave out --dns.")
 	}
 	names := append([]string{req.Domain}, rc.Aliases...)
-	for _, name := range names {
+	requests := make([]dns.CreateRequest, len(names))
+	for i, name := range names {
+		requests[i] = dns.CreateRequest{Name: name, Proxied: req.Proxied, Replace: req.DNSOverwrite}
+	}
+
+	// Refuse before changing anything when a record points somewhere else (e.g. production).
+	if !req.DNSOverwrite {
+		var clashes []string
+		for _, r := range requests {
+			conflicts, err := a.DNS.Conflicts(ctx, r)
+			if err != nil {
+				return err
+			}
+			for _, c := range conflicts {
+				clashes = append(clashes, fmt.Sprintf("%s %s -> %s", c.Type, c.Name, c.Content))
+			}
+		}
+		if len(clashes) > 0 {
+			return apperr.BadArg("DNS records already exist and point elsewhere: %s.", strings.Join(clashes, "; ")).
+				WithHint("Pass --dns-overwrite to replace them, or manage the record yourself with `webman dns create`.")
+		}
+	}
+	for i, name := range names {
 		sink.Step(fmt.Sprintf("Creating DNS record for %s...", name))
-		change, err := a.DNS.Upsert(ctx, dns.CreateRequest{Name: name, Proxied: req.Proxied})
+		change, err := a.DNS.Upsert(ctx, requests[i])
 		if err != nil {
 			return err
 		}

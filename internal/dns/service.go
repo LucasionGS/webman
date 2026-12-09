@@ -20,6 +20,9 @@ type CreateRequest struct {
 	Content string `json:"content,omitempty"` // "" = config.DNS.TargetIP, else the detected public IPv4
 	TTL     int    `json:"ttl,omitempty"`     // 0 = config.DNS.TTL
 	Proxied *bool  `json:"proxied,omitempty"` // nil = config.DNS.Proxied (ignored when the provider can't proxy)
+	// Replace allows an upsert to take over several existing records of the same name and type: the first
+	// is updated and the others are deleted. Without it, more than one existing record is refused.
+	Replace bool `json:"replace,omitempty"`
 }
 
 // ChangeResult reports what an upsert/delete did.
@@ -271,31 +274,72 @@ func (s *Service) resolveCreate(ctx context.Context, caps Capabilities, req Crea
 	return r, nil
 }
 
-// Upsert creates the record or updates the existing one with the same name and type.
-func (s *Service) Upsert(ctx context.Context, req CreateRequest) (*ChangeResult, error) {
+// lookup resolves a request: the provider, the record to write, its zone and the existing records of the same name and type.
+func (s *Service) lookup(ctx context.Context, req CreateRequest) (Provider, Record, *Zone, []Record, error) {
 	p, err := s.Provider()
 	if err != nil {
-		return nil, err
+		return nil, Record{}, nil, nil, err
 	}
 	want, err := s.resolveCreate(ctx, p.Capabilities(), req)
 	if err != nil {
-		return nil, err
+		return nil, want, nil, nil, err
 	}
 	zone, err := s.ZoneFor(ctx, want.Name)
 	if err != nil {
-		return nil, err
+		return nil, want, nil, nil, err
 	}
 	want.Zone = zone.Name
-	existing, err := p.Records(ctx, *zone)
+	all, err := p.Records(ctx, *zone)
+	if err != nil {
+		return nil, want, nil, nil, err
+	}
+	var existing []Record
+	for _, cur := range all {
+		if normalizeName(cur.Name) == want.Name && cur.Type == want.Type {
+			cur.Zone = zone.Name
+			existing = append(existing, cur)
+		}
+	}
+	return p, want, zone, existing, nil
+}
+
+// Conflicts returns the existing records of the request's name and type whose content differs from what
+// Upsert would write, so a caller can refuse before overwriting something that points elsewhere.
+func (s *Service) Conflicts(ctx context.Context, req CreateRequest) ([]Record, error) {
+	_, want, _, existing, err := s.lookup(ctx, req)
 	if err != nil {
 		return nil, err
 	}
+	var out []Record
 	for _, cur := range existing {
-		if normalizeName(cur.Name) != want.Name || cur.Type != want.Type {
-			continue
+		if !strings.EqualFold(cur.Content, want.Content) {
+			out = append(out, cur)
 		}
-		cur.Zone = zone.Name
-		if sameRecord(cur, want) {
+	}
+	return out, nil
+}
+
+// describe is "A app.example.com -> 1.2.3.4".
+func describe(r Record) string { return fmt.Sprintf("%s %s -> %s", r.Type, r.Name, r.Content) }
+
+// Upsert creates the record or updates the existing one with the same name and type.
+// More than one existing record of that name and type is apperr.BadArgs unless req.Replace is set.
+func (s *Service) Upsert(ctx context.Context, req CreateRequest) (*ChangeResult, error) {
+	p, want, zone, existing, err := s.lookup(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	if len(existing) > 1 && !req.Replace {
+		lines := make([]string, len(existing))
+		for i, r := range existing {
+			lines[i] = describe(r)
+		}
+		return nil, apperr.BadArg("%s has %d %s records, so it's unclear which one to change: %s.", want.Name, len(existing), want.Type, strings.Join(lines, "; ")).
+			WithHint("Delete the extra records, or replace all of them with --replace.")
+	}
+	if len(existing) > 0 {
+		cur := existing[0]
+		if len(existing) == 1 && sameRecord(cur, want) {
 			return &ChangeResult{Action: "unchanged", Record: &cur}, nil
 		}
 		want.ID, want.Comment = cur.ID, cur.Comment
@@ -307,6 +351,11 @@ func (s *Service) Upsert(ctx context.Context, req CreateRequest) (*ChangeResult,
 			return nil, err
 		}
 		updated.Zone = zone.Name
+		for _, extra := range existing[1:] {
+			if err := p.Delete(ctx, *zone, extra.ID); err != nil {
+				return nil, fmt.Errorf("deleting the extra record %s: %w", describe(extra), err)
+			}
+		}
 		return &ChangeResult{Action: "updated", Record: updated}, nil
 	}
 	created, err := p.Create(ctx, *zone, want)

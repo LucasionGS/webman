@@ -20,6 +20,7 @@ func newSiteCreateCmd(e *Env) *cobra.Command {
 		Vars     []string // k=v
 		Cert     bool
 		DNS      bool
+		DNSOver  bool
 		Enable   bool
 		Proxied  bool // only used when --proxied was passed (boolFlagChanged)
 	}
@@ -44,7 +45,9 @@ func newSiteCreateCmd(e *Env) *cobra.Command {
 				Init:     create.Init,
 				Cert:     create.Cert,
 				DNS:      create.DNS,
-				Enable:   create.Enable,
+
+				DNSOverwrite: create.DNSOver,
+				Enable:       create.Enable,
 			}
 			if boolFlagChanged(cmd.Flags(), "proxied") {
 				req.Proxied = &create.Proxied
@@ -59,6 +62,7 @@ func newSiteCreateCmd(e *Env) *cobra.Command {
 	cf.StringArrayVar(&create.Vars, "var", nil, "Template variable `K=V` (repeatable)")
 	cf.BoolVar(&create.Cert, "cert", false, "Issue a certificate after creating")
 	cf.BoolVar(&create.DNS, "dns", false, "Create the DNS record first")
+	cf.BoolVar(&create.DNSOver, "dns-overwrite", false, "With --dns: replace an existing record that points elsewhere")
 	cf.BoolVarP(&create.Enable, "enable", "e", false, "Enable the site")
 	cf.BoolVar(&create.Proxied, "proxied", false, "Proxy the DNS record (when the provider supports it)")
 	return createCmd
