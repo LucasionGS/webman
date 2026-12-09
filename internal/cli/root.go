@@ -148,14 +148,7 @@ func (e *Env) runRoot(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	if !a.IsConfigured() {
-		initCmd, _, err := cmd.Root().Find([]string{"init"})
-		if err != nil || initCmd == nil || initCmd.RunE == nil {
-			return apperr.Failed("webman is not configured yet.").WithHint("Run `%s init`.", e.Name)
-		}
-		e.Print.Step("webman is not configured yet. Starting the setup...")
-		return initCmd.RunE(initCmd, nil)
-	}
+	// Unconfigured installs get the TUI's own first-run wizard
 	return e.RunTUI(cmd.Context(), a)
 }
 
