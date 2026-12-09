@@ -18,7 +18,10 @@ package history
 
 import (
 	"context"
+	"strings"
 	"time"
+
+	"github.com/LucasionGS/webman/internal/apperr"
 )
 
 // Entry statuses.
@@ -60,7 +63,7 @@ const (
 type FileSnapshot struct {
 	Path   string `json:"path"`
 	Kind   string `json:"kind"` // Kind* constant
-	Mode   uint32 `json:"mode"` // permission bits (fs.FileMode.Perm)
+	Mode   uint32 `json:"mode"` // unix permission bits incl. setuid/setgid/sticky (see UnixMode)
 	UID    int    `json:"uid"`
 	GID    int    `json:"gid"`
 	Target string `json:"target,omitempty"` // symlink target (KindSymlink)
@@ -113,18 +116,63 @@ func (s *Service) List(ctx context.Context) ([]Entry, error) {
 
 // Get returns one entry with diffs. id "" or "latest" means the newest entry.
 func (s *Service) Get(ctx context.Context, id string) (*Detail, error) {
-	// TODO(builder): resolve "" / "latest"; unknown id → apperr.BadArgs with hint "Run `webman history` to list IDs."
-	panic("not implemented")
+	id, err := s.Resolve(ctx, id, false)
+	if err != nil {
+		return nil, err
+	}
+	return s.backend.HistoryGet(ctx, id)
 }
 
 // Rollback restores the snapshot of entry id. id "" means the newest entry that is not itself rolled back.
 func (s *Service) Rollback(ctx context.Context, id string) (*Entry, error) {
-	// TODO(builder): resolve id, then s.backend.HistoryRollback.
-	panic("not implemented")
+	id, err := s.Resolve(ctx, id, true)
+	if err != nil {
+		return nil, err
+	}
+	return s.backend.HistoryRollback(ctx, id)
+}
+
+// Resolve turns a user-given ID into a full entry ID. "" and "latest" mean the
+// newest entry (for a rollback: the newest applied one), and a unique prefix
+// of an ID matches that entry.
+func (s *Service) Resolve(ctx context.Context, id string, rollback bool) (string, error) {
+	entries, err := s.backend.HistoryList(ctx)
+	if err != nil {
+		return "", err
+	}
+	if id == "" || id == "latest" {
+		for _, e := range entries {
+			if !rollback || e.Status == StatusApplied {
+				return e.ID, nil
+			}
+		}
+		if rollback {
+			return "", apperr.BadArg("There is no applied change to roll back.").WithHint("Run `webman history` to list recorded changes.")
+		}
+		return "", apperr.BadArg("No changes have been recorded yet.")
+	}
+	var matches []string
+	for _, e := range entries {
+		if e.ID == id {
+			return id, nil
+		}
+		if strings.HasPrefix(e.ID, id) {
+			matches = append(matches, e.ID)
+		}
+	}
+	switch len(matches) {
+	case 1:
+		return matches[0], nil
+	case 0:
+		return "", apperr.BadArg("No history entry with ID %q.", id).WithHint("Run `webman history` to list IDs.")
+	}
+	return "", apperr.BadArg("The ID %q matches %d entries.", id, len(matches)).WithHint("Use more of the ID, e.g. %s.", matches[0])
 }
 
 // UnifiedDiff returns a unified diff from a to b with the given file labels. Returns "" when equal.
 func UnifiedDiff(a, b, labelA, labelB string) string {
-	// TODO(builder): small Myers/LCS line diff with 3 lines of context.
-	panic("not implemented")
+	if a == b {
+		return ""
+	}
+	return formatUnified(diffLines(splitLines(a), splitLines(b)), labelA, labelB)
 }

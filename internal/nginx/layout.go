@@ -2,6 +2,9 @@ package nginx
 
 import (
 	"context"
+	"path/filepath"
+	"sort"
+	"strings"
 
 	"github.com/LucasionGS/webman/internal/apperr"
 	"github.com/LucasionGS/webman/internal/config"
@@ -57,6 +60,28 @@ func NewLayout(cfg *config.Config) (Layout, error) {
 	return f(cfg), nil
 }
 
+// DisabledSuffix is appended to a site file to disable it in the confd/custom layouts.
+const DisabledSuffix = ".disabled"
+
+// SiteNameFromFile strips the naming pattern (e.g. "{domain}.conf") from a
+// file name. Names that don't match the pattern are returned unchanged.
+func SiteNameFromFile(naming, file string) string {
+	prefix, suffix, ok := strings.Cut(naming, "{domain}")
+	if !ok {
+		return file
+	}
+	if strings.HasPrefix(file, prefix) && strings.HasSuffix(file, suffix) && len(file) > len(prefix)+len(suffix) {
+		return file[len(prefix) : len(file)-len(suffix)]
+	}
+	return file
+}
+
+// isIgnoredFile skips hidden files and editor/backup leftovers.
+func isIgnoredFile(name string) bool {
+	return strings.HasPrefix(name, ".") || strings.HasSuffix(name, "~") || strings.HasSuffix(name, ".bak") ||
+		strings.HasSuffix(name, ".orig") || strings.HasSuffix(name, ".swp") || strings.HasSuffix(name, ".dpkg-dist") || strings.HasSuffix(name, ".dpkg-old")
+}
+
 // SitesLayout: files in AvailableDir, enabled by a symlink in EnabledDir.
 type SitesLayout struct {
 	cfg *config.Config
@@ -67,38 +92,96 @@ func (l *SitesLayout) Name() string { return config.LayoutSites }
 
 // Files implements Layout.
 func (l *SitesLayout) Files(ctx context.Context, exec priv.Executor) ([]SiteFile, error) {
-	// TODO(builder)
-	panic("not implemented")
+	avail, enabled := l.cfg.Nginx.AvailableDir, l.cfg.Nginx.EnabledDir
+	availEntries, err := exec.ReadDir(ctx, avail)
+	if err != nil {
+		return nil, apperr.Wrap(apperr.General, err, "Failed to list %s.", avail).
+			WithHint("Create the layout with `webman init --accept create-sites-layout`, or change `nginx.available_dir`.")
+	}
+	enabledEntries, err := exec.ReadDir(ctx, enabled)
+	if err != nil {
+		return nil, apperr.Wrap(apperr.General, err, "Failed to list %s.", enabled).
+			WithHint("Create the layout with `webman init --accept create-sites-layout`, or change `nginx.enabled_dir`.")
+	}
+	enabledByName := map[string]priv.FileInfo{}
+	for _, e := range enabledEntries {
+		if !isIgnoredFile(e.Name) {
+			enabledByName[e.Name] = e
+		}
+	}
+	var out []SiteFile
+	seen := map[string]bool{}
+	for _, e := range availEntries {
+		if e.IsDir || isIgnoredFile(e.Name) {
+			continue
+		}
+		f := SiteFile{Name: SiteNameFromFile(l.cfg.Nginx.Naming, e.Name), Path: filepath.Join(avail, e.Name)}
+		if _, ok := enabledByName[e.Name]; ok {
+			f.Enabled, f.EnabledPath = true, filepath.Join(enabled, e.Name)
+		}
+		seen[e.Name] = true
+		out = append(out, f)
+	}
+	// Files that exist only in the enabled dir (copies or links to elsewhere) still count as sites.
+	for name, e := range enabledByName {
+		if seen[name] || e.IsDir {
+			continue
+		}
+		path := filepath.Join(enabled, name)
+		if e.Link != "" {
+			path = e.Link
+			if !filepath.IsAbs(path) {
+				path = filepath.Join(enabled, path)
+			}
+		}
+		out = append(out, SiteFile{Name: SiteNameFromFile(l.cfg.Nginx.Naming, name), Path: path, EnabledPath: filepath.Join(enabled, name), Enabled: true})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
 }
 
 // Path implements Layout.
 func (l *SitesLayout) Path(name string) (disabled, enabled string) {
-	// TODO(builder)
-	panic("not implemented")
+	p := filepath.Join(l.cfg.Nginx.AvailableDir, l.cfg.SiteFileName(name))
+	return p, p
+}
+
+// enabledPathFor returns the symlink path for a site file.
+func (l *SitesLayout) enabledPathFor(f SiteFile) string {
+	if f.EnabledPath != "" {
+		return f.EnabledPath
+	}
+	return filepath.Join(l.cfg.Nginx.EnabledDir, filepath.Base(f.Path))
 }
 
 // Create implements Layout.
 func (l *SitesLayout) Create(tx *priv.Transaction, name string, content []byte, enable bool) {
-	// TODO(builder)
-	panic("not implemented")
+	path, _ := l.Path(name)
+	tx.Write(path, content, 0o644)
+	if enable {
+		tx.Symlink(filepath.Join(l.cfg.Nginx.EnabledDir, filepath.Base(path)), path)
+	}
 }
 
 // Enable implements Layout.
 func (l *SitesLayout) Enable(tx *priv.Transaction, f SiteFile) {
-	// TODO(builder)
-	panic("not implemented")
+	tx.Symlink(l.enabledPathFor(f), f.Path)
 }
 
 // Disable implements Layout.
 func (l *SitesLayout) Disable(tx *priv.Transaction, f SiteFile) {
-	// TODO(builder)
-	panic("not implemented")
+	tx.Remove(l.enabledPathFor(f), false)
 }
 
 // Remove implements Layout.
 func (l *SitesLayout) Remove(tx *priv.Transaction, f SiteFile) {
-	// TODO(builder)
-	panic("not implemented")
+	if f.Enabled {
+		tx.Remove(l.enabledPathFor(f), false)
+	}
+	// Only delete the file itself when it lives in the available dir, never a link target elsewhere.
+	if f.Path != f.EnabledPath && filepath.Dir(f.Path) == filepath.Clean(l.cfg.Nginx.AvailableDir) {
+		tx.Remove(f.Path, false)
+	}
 }
 
 // DirLayout: files in SitesDir; disabled files get a `.disabled` suffix
@@ -113,36 +196,56 @@ func (l *DirLayout) Name() string { return l.name }
 
 // Files implements Layout.
 func (l *DirLayout) Files(ctx context.Context, exec priv.Executor) ([]SiteFile, error) {
-	// TODO(builder)
-	panic("not implemented")
+	dir := l.cfg.Nginx.SitesDir
+	entries, err := exec.ReadDir(ctx, dir)
+	if err != nil {
+		return nil, apperr.Wrap(apperr.General, err, "Failed to list %s.", dir).
+			WithHint("Check `nginx.sites_dir` with `webman config get nginx.sites_dir`.")
+	}
+	var out []SiteFile
+	for _, e := range entries {
+		if e.IsDir || isIgnoredFile(e.Name) {
+			continue
+		}
+		base := strings.TrimSuffix(e.Name, DisabledSuffix)
+		enabled := base == e.Name
+		// nginx only includes *.conf from conf.d, so other files there are not vhosts.
+		if l.name == config.LayoutConfD && !strings.HasSuffix(base, ".conf") {
+			continue
+		}
+		out = append(out, SiteFile{Name: SiteNameFromFile(l.cfg.Nginx.Naming, base), Path: filepath.Join(dir, e.Name), Enabled: enabled})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
 }
 
 // Path implements Layout.
 func (l *DirLayout) Path(name string) (disabled, enabled string) {
-	// TODO(builder)
-	panic("not implemented")
+	enabled = filepath.Join(l.cfg.Nginx.SitesDir, l.cfg.SiteFileName(name))
+	return enabled + DisabledSuffix, enabled
 }
 
 // Create implements Layout.
 func (l *DirLayout) Create(tx *priv.Transaction, name string, content []byte, enable bool) {
-	// TODO(builder)
-	panic("not implemented")
+	disabled, enabled := l.Path(name)
+	if enable {
+		tx.Write(enabled, content, 0o644)
+		return
+	}
+	tx.Write(disabled, content, 0o644)
 }
 
 // Enable implements Layout.
 func (l *DirLayout) Enable(tx *priv.Transaction, f SiteFile) {
-	// TODO(builder)
-	panic("not implemented")
+	tx.Rename(f.Path, strings.TrimSuffix(f.Path, DisabledSuffix))
 }
 
 // Disable implements Layout.
 func (l *DirLayout) Disable(tx *priv.Transaction, f SiteFile) {
-	// TODO(builder)
-	panic("not implemented")
+	tx.Rename(f.Path, f.Path+DisabledSuffix)
 }
 
 // Remove implements Layout.
 func (l *DirLayout) Remove(tx *priv.Transaction, f SiteFile) {
-	// TODO(builder)
-	panic("not implemented")
+	tx.Remove(f.Path, false)
 }

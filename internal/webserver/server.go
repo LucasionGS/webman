@@ -8,6 +8,7 @@ package webserver
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/LucasionGS/webman/internal/priv"
@@ -54,8 +55,16 @@ const MarkerPrefix = "# webman: "
 
 // Domains returns ServerNames without wildcards, regexes and "_".
 func (s *Site) Domains() []string {
-	// TODO(builder): filter out "_", "~regex", "*.x" and ".x" forms.
-	panic("not implemented")
+	var out []string
+	seen := map[string]bool{}
+	for _, name := range s.ServerNames {
+		if name == "" || name == "_" || strings.ContainsAny(name, "*~$") || strings.HasPrefix(name, ".") || seen[name] {
+			continue
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	return out
 }
 
 // CreateRequest creates a vhost from already-rendered content.

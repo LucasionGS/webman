@@ -84,6 +84,9 @@ func New(opts Options) (*App, error) {
 		HistoryDir:  cfg.History.Dir,
 		HistoryKeep: cfg.History.Keep,
 		OS:          a.OS,
+		// Extra write roots for the root side, on top of priv.DefaultRoots
+		Roots: priv.RootsFromPatterns(cfg.Nginx.ConfDir, cfg.Nginx.AvailableDir, cfg.Nginx.EnabledDir, cfg.Nginx.SitesDir,
+			cfg.Web.Root, cfg.Logs.AccessPattern, cfg.Logs.ErrorPattern),
 	})
 	a.History = history.NewService(a.Priv)
 

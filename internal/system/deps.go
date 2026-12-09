@@ -1,5 +1,10 @@
 package system
 
+import (
+	"path/filepath"
+	"strings"
+)
+
 // Dependency is a named system requirement, referenced by templates'
 // `requires:` lists and by services (certbot, git, mariadb-dump...).
 //
@@ -36,8 +41,25 @@ var Deps = map[string]Dependency{
 
 // CheckDep checks one dependency by name. Unknown names are checked as a plain binary name.
 func CheckDep(name string) DepStatus {
-	// TODO(builder): Binaries via Which, then Globs via filepath.Glob; fill Hint via InstallHint when missing.
-	panic("not implemented")
+	dep, known := Deps[name]
+	if !known {
+		dep = Dependency{Name: name, Binaries: []string{name}}
+	}
+	st := DepStatus{Name: name}
+	for _, bin := range dep.Binaries {
+		if p, ok := Which(bin); ok {
+			st.Installed, st.Path = true, p
+			return st
+		}
+	}
+	for _, pattern := range dep.Globs {
+		if matches, err := filepath.Glob(pattern); err == nil && len(matches) > 0 {
+			st.Installed, st.Path = true, matches[0]
+			return st
+		}
+	}
+	st.Hint = DetectOS().InstallHint(name)
+	return st
 }
 
 // CheckDeps checks several dependencies and returns them in order.
@@ -53,6 +75,18 @@ func CheckDeps(names []string) []DepStatus {
 // e.g. "sudo pacman -S certbot certbot-nginx" or "sudo apt install certbot python3-certbot-nginx".
 // Returns a generic sentence when the package or the family is unknown.
 func (o OSInfo) InstallHint(dep string) string {
-	// TODO(builder): look up Deps[dep].Packages[o.Family]; pm2 → "npm install -g pm2".
-	panic("not implemented")
+	if dep == "pm2" {
+		return "npm install -g pm2"
+	}
+	pkg := Deps[dep].Packages[o.Family]
+	if pkg == "" {
+		pkg = dep
+	}
+	switch o.Family {
+	case FamilyArch:
+		return "sudo pacman -S " + pkg
+	case FamilyDebian:
+		return "sudo apt install " + pkg
+	}
+	return "Install " + strings.Fields(pkg)[0] + " with your package manager."
 }

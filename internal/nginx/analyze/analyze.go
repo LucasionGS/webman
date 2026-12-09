@@ -9,6 +9,7 @@ package analyze
 
 import (
 	"context"
+	"path/filepath"
 
 	"github.com/LucasionGS/webman/internal/config"
 	"github.com/LucasionGS/webman/internal/priv"
@@ -157,12 +158,74 @@ func New(cfg *config.Config, exec priv.Executor, os system.OSInfo) *Analyzer {
 // Run performs the full analysis. It never fails because nginx is missing:
 // that is reported in Result.Nginx.Installed with an install hint.
 func (a *Analyzer) Run(ctx context.Context, opts Options) (*Result, error) {
-	// TODO(builder)
-	panic("not implemented")
+	r := &Result{
+		OS:          a.os,
+		Servers:     []ServerRef{},
+		Suggestions: []Suggestion{},
+		Warnings:    []string{},
+	}
+	rd := &reader{ctx: ctx, exec: a.exec, sudo: opts.UseSudo}
+
+	tree, mainConf, info := a.detectNginx(rd, r)
+	blocks := collectBlocks(tree)
+	for _, b := range blocks {
+		r.Servers = append(r.Servers, b.ref)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	a.detectService(rd, r)
+	a.detectLayout(rd, r, tree, blocks, mainConf)
+	a.detectWebRoot(r, blocks, mainConf)
+	a.detectLogs(r, blocks)
+	a.detectOwnership(r, tree, info)
+	a.detectPHP(rd, r, tree)
+	a.detectCertbot(rd, r)
+	a.detectMySQL(rd, r)
+	return r, nil
 }
 
 // Apply writes every value of r into cfg (found or default). Callers apply user overrides afterwards.
 func (r *Result) Apply(cfg *config.Config) {
-	// TODO(builder)
-	panic("not implemented")
+	if r.Nginx.Binary.Found {
+		// Only pin the binary when PATH alone would not find the same one.
+		if p, ok := system.Which("nginx"); !ok || p != r.Nginx.Binary.Value {
+			cfg.Nginx.Binary = r.Nginx.Binary.Value
+		}
+	}
+	if conf := r.Nginx.ConfPath.Value; conf != "" {
+		cfg.Nginx.MainConf = conf
+		cfg.Nginx.ConfDir = filepath.Dir(conf)
+	}
+	setIf(&cfg.Nginx.Service, r.Nginx.Service.Value)
+
+	setIf(&cfg.Nginx.Layout, r.Layout.Layout.Value)
+	setIf(&cfg.Nginx.AvailableDir, r.Layout.AvailableDir.Value)
+	setIf(&cfg.Nginx.EnabledDir, r.Layout.EnabledDir.Value)
+	setIf(&cfg.Nginx.SitesDir, r.Layout.SitesDir.Value)
+	setIf(&cfg.Nginx.Naming, r.Layout.Naming.Value)
+
+	setIf(&cfg.Web.Root, r.WebRoot.Value)
+	setIf(&cfg.Web.User, r.User.Value)
+	setIf(&cfg.Web.Group, r.Group.Value)
+	setIf(&cfg.Logs.AccessPattern, r.AccessPattern.Value)
+	setIf(&cfg.Logs.ErrorPattern, r.ErrorPattern.Value)
+
+	setIf(&cfg.PHP.SocketPattern, r.PHP.SocketPattern.Value)
+	if r.Certbot.Binary.Found {
+		if p, ok := system.Which("certbot"); !ok || p != r.Certbot.Binary.Value {
+			cfg.Certbot.Binary = r.Certbot.Binary.Value
+		}
+	}
+	if r.Certbot.Email.Found && cfg.Certbot.Email == "" {
+		cfg.Certbot.Email = r.Certbot.Email.Value
+	}
+}
+
+// setIf assigns v to dst unless v is empty.
+func setIf(dst *string, v string) {
+	if v != "" {
+		*dst = v
+	}
 }

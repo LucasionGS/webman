@@ -30,8 +30,9 @@ func (e *Env) handleError(cmd *cobra.Command, err error) int {
 	ae := apperr.From(err)
 
 	if e.Flags.JSON {
-		data, _ := json.Marshal(map[string]*apperr.Error{"error": ae})
-		fmt.Fprintln(e.Err, string(data))
+		enc := json.NewEncoder(e.Err)
+		enc.SetEscapeHTML(false)
+		_ = enc.Encode(map[string]*apperr.Error{"error": ae})
 		return int(ae.Code)
 	}
 
@@ -51,7 +52,7 @@ func (e *Env) handleError(cmd *cobra.Command, err error) int {
 	}
 	if ae.ShowUsage && cmd != nil {
 		fmt.Fprintln(e.Err)
-		e.writeUsage(e.Err, cmd)
+		e.writeCommandUsage(e.Err, cmd)
 	}
 	return int(ae.Code)
 }

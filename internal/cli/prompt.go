@@ -2,11 +2,15 @@ package cli
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
+	"os"
+	"strconv"
 	"strings"
 
 	"github.com/LucasionGS/webman/internal/apperr"
+	"github.com/charmbracelet/x/term"
 )
 
 // Prompter asks questions on the terminal. When Enabled is false (no TTY or
@@ -32,6 +36,10 @@ func (p *Prompter) Confirm(question string) (bool, error) {
 	}
 	fmt.Fprintf(p.Out, "%s [y/N]: ", question)
 	line, err := p.readLine()
+	if errors.Is(err, io.EOF) { // Ctrl+D answers no
+		fmt.Fprintln(p.Out)
+		return false, nil
+	}
 	if err != nil {
 		return false, err
 	}
@@ -54,6 +62,13 @@ func (p *Prompter) Input(prompt, def, flagHint string) (string, error) {
 		fmt.Fprintf(p.Out, "%s: ", prompt)
 	}
 	line, err := p.readLine()
+	if errors.Is(err, io.EOF) { // Ctrl+D takes the default
+		fmt.Fprintln(p.Out)
+		if def == "" {
+			return "", apperr.BadArg("Missing value: %s.", prompt).WithHint("Pass it with %s.", flagHint)
+		}
+		return def, nil
+	}
 	if err != nil {
 		return "", err
 	}
@@ -65,14 +80,68 @@ func (p *Prompter) Input(prompt, def, flagHint string) (string, error) {
 
 // Password reads a secret without echo. Non-interactive is BadArgs naming flagHint.
 func (p *Prompter) Password(prompt, flagHint string) (string, error) {
-	// TODO(builder): disable echo (charmbracelet/x/term is already a dependency), read, restore.
-	panic("not implemented")
+	if !p.Enabled {
+		return "", apperr.BadArg("Missing value: %s.", prompt).WithHint("Pass it with %s.", flagHint)
+	}
+	fd := os.Stdin.Fd()
+	if f, ok := p.In.(*os.File); ok {
+		fd = f.Fd()
+	}
+	fmt.Fprintf(p.Out, "%s: ", prompt)
+	secret, err := term.ReadPassword(fd)
+	fmt.Fprintln(p.Out)
+	if err != nil {
+		return "", apperr.Wrap(apperr.General, err, "Failed to read input.")
+	}
+	return string(secret), nil
 }
 
 // Select shows numbered options and returns the chosen index (def when the answer is empty or non-interactive).
+// A def outside the options means there is no default: non-interactive then fails with BadArgs, and an empty answer asks again.
 func (p *Prompter) Select(prompt string, options []string, def int) (int, error) {
-	// TODO(builder)
-	panic("not implemented")
+	hasDef := def >= 0 && def < len(options)
+	if !p.Enabled {
+		if !hasDef {
+			return -1, apperr.BadArg("Missing choice: %s.", prompt).WithHint("Pass it as an option, or run in a terminal.")
+		}
+		return def, nil
+	}
+	fmt.Fprintln(p.Out, prompt)
+	for i, o := range options {
+		marker := " "
+		if hasDef && i == def {
+			marker = "*"
+		}
+		fmt.Fprintf(p.Out, " %s %d) %s\n", marker, i+1, o)
+	}
+	for {
+		if hasDef {
+			fmt.Fprintf(p.Out, "Choose [%d]: ", def+1)
+		} else {
+			fmt.Fprint(p.Out, "Choose: ")
+		}
+		line, err := p.readLine()
+		if err != nil {
+			if errors.Is(err, io.EOF) && hasDef {
+				fmt.Fprintln(p.Out)
+				return def, nil
+			}
+			return -1, err
+		}
+		answer := strings.TrimSpace(line)
+		if answer == "" && hasDef {
+			return def, nil
+		}
+		if n, convErr := strconv.Atoi(answer); convErr == nil && n >= 1 && n <= len(options) {
+			return n - 1, nil
+		}
+		for i, o := range options {
+			if answer != "" && strings.EqualFold(answer, o) {
+				return i, nil
+			}
+		}
+		fmt.Fprintf(p.Out, "Enter a number from 1 to %d.\n", len(options))
+	}
 }
 
 func (p *Prompter) readLine() (string, error) {

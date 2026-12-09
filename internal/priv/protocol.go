@@ -36,7 +36,9 @@ type Request struct {
 	// History settings from the user's config.
 	HistoryDir  string `json:"history_dir"`
 	HistoryKeep int    `json:"history_keep"`
-	User        string `json:"user"` // invoking user, recorded in history
+	// Roots are Options.Roots; the helper validates them (see newPolicy).
+	Roots []string `json:"roots,omitempty"`
+	User  string   `json:"user"` // invoking user, recorded in history
 }
 
 // Response is written by the helper to stdout as newline-delimited JSON
@@ -49,6 +51,9 @@ type Response struct {
 	Done bool   `json:"done,omitempty"` // final frame
 
 	Error *apperr.Error `json:"error,omitempty"`
+	// Errno classifies a filesystem error ("not_exist", "permission", "exist")
+	// so errors.Is(err, fs.ErrNotExist) still works on the caller's side.
+	Errno string `json:"errno,omitempty"`
 
 	Result  *Result         `json:"result,omitempty"`
 	Output  *CommandOutput  `json:"output,omitempty"`

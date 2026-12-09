@@ -39,6 +39,14 @@ func (e *Env) help(cmd *cobra.Command, args []string) {
 	e.writeUsage(w, cmd)
 }
 
+// writeCommandUsage prints a one-line description, then the usage block (used after argument errors).
+func (e *Env) writeCommandUsage(w io.Writer, cmd *cobra.Command) {
+	if cmd.HasParent() {
+		fmt.Fprintln(w, cmd.Short)
+	}
+	e.writeUsage(w, cmd)
+}
+
 // writeUsage prints the usage line, commands and options of cmd.
 func (e *Env) writeUsage(w io.Writer, cmd *cobra.Command) {
 	fmt.Fprintf(w, "Usage: %s\n", usageLine(cmd))

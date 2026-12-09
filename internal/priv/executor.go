@@ -5,6 +5,9 @@ import (
 	"io"
 	"io/fs"
 	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/LucasionGS/webman/internal/history"
@@ -77,8 +80,37 @@ type Options struct {
 	// HistoryDir and HistoryKeep come from config.History and are passed to the helper with every request.
 	HistoryDir  string
 	HistoryKeep int
+	// Roots are extra directories the root side may change, on top of
+	// DefaultRoots: the nginx dirs, web root and log dirs from config. Build
+	// them with RootsFromPatterns. Passed to the helper with every request.
+	Roots []string
 	// OS is used for install hints in errors.
 	OS system.OSInfo
+}
+
+// RootsFromPatterns turns config paths and path patterns into roots: each
+// pattern is cut before its first element containing a `{placeholder}`, e.g.
+// "/var/www/{domain}" → "/var/www" and "/var/log/nginx/{domain}.access.log" →
+// "/var/log/nginx". Empty and relative values are skipped.
+func RootsFromPatterns(patterns ...string) []string {
+	var out []string
+	for _, p := range patterns {
+		if !filepath.IsAbs(p) {
+			continue
+		}
+		parts := strings.Split(filepath.Clean(p), "/")
+		for i, part := range parts {
+			if strings.Contains(part, "{") {
+				parts = parts[:i]
+				break
+			}
+		}
+		root := strings.Join(parts, "/")
+		if root != "" && !slices.Contains(out, root) {
+			out = append(out, root)
+		}
+	}
+	return out
 }
 
 // New returns a Local executor when running as root, otherwise a Sudo executor.

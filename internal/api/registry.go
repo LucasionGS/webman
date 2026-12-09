@@ -12,10 +12,15 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"reflect"
 	"sort"
+	"strings"
 
 	"github.com/LucasionGS/webman/internal/app"
 	"github.com/LucasionGS/webman/internal/apperr"
@@ -84,14 +89,35 @@ func Register[P, R any](r *Registry, name, description string, opts Options, fn 
 }
 
 func decodeParams(raw json.RawMessage, into any) error {
-	// TODO(builder): skip empty/"null"; json.Decoder with DisallowUnknownFields; map errors to apperr.BadArg("Invalid params: ...").
-	if len(raw) == 0 || string(raw) == "null" {
+	if len(bytes.TrimSpace(raw)) == 0 || string(bytes.TrimSpace(raw)) == "null" {
 		return nil
 	}
-	if err := json.Unmarshal(raw, into); err != nil {
-		return apperr.Wrap(apperr.BadArgs, err, "Invalid params.")
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(into); err != nil {
+		return apperr.Wrap(apperr.BadArgs, err, "Invalid params: %s.", describeDecodeError(err)).
+			WithHint("Run `webman api` to see the params each method takes.")
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return apperr.BadArg("Invalid params: unexpected data after the JSON value.")
 	}
 	return nil
+}
+
+// describeDecodeError turns a json error into a short sentence.
+func describeDecodeError(err error) string {
+	var typeErr *json.UnmarshalTypeError
+	if errors.As(err, &typeErr) {
+		if typeErr.Field != "" {
+			return fmt.Sprintf("%q must be %s, not %s", typeErr.Field, typeErr.Type, typeErr.Value)
+		}
+		return fmt.Sprintf("expected %s, got %s", typeErr.Type, typeErr.Value)
+	}
+	msg := err.Error()
+	if field, ok := strings.CutPrefix(msg, "json: unknown field "); ok {
+		return "unknown field " + field
+	}
+	return msg
 }
 
 // Get returns a method by name, or nil.
@@ -103,10 +129,25 @@ func (r *Registry) Get(name string) *Method {
 func (r *Registry) Call(ctx context.Context, name string, params json.RawMessage) (any, error) {
 	m := r.methods[name]
 	if m == nil {
-		return nil, apperr.BadArg("Unknown API method: %s.", name).
-			WithHint("Run `webman api` to list the available methods.")
+		e := apperr.BadArg("Unknown API method: %s.", name)
+		if near := r.suggest(name); len(near) > 0 {
+			return nil, e.WithHint("Did you mean: %s? Run `webman api` to list the methods.", strings.Join(near, ", "))
+		}
+		return nil, e.WithHint("Run `webman api` to list the available methods.")
 	}
 	return m.Handler(ctx, params)
+}
+
+// suggest returns up to three method names that share the area prefix or a word with name.
+func (r *Registry) suggest(name string) []string {
+	area, _, _ := strings.Cut(name, ".")
+	var out []string
+	for _, m := range r.List() {
+		if strings.HasPrefix(m.Name, area+".") || strings.Contains(m.Name, name) || strings.Contains(name, m.Name) {
+			out = append(out, m.Name)
+		}
+	}
+	return out[:min(len(out), 3)]
 }
 
 // List returns all methods sorted by name.
@@ -137,4 +178,79 @@ func New(a *app.App) *Registry {
 	registerDNS(r, a)
 	registerDB(r, a)
 	return r
+}
+
+// Shape describes a params type for humans, e.g. `{site: string, certs?: bool}`.
+// `-` means the method takes no params; `?` marks optional (omitempty) fields.
+func Shape(t reflect.Type) string {
+	if t == nil {
+		return "-"
+	}
+	s := shape(t, 0)
+	if s == "{}" {
+		return "-"
+	}
+	return s
+}
+
+func shape(t reflect.Type, depth int) string {
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if t == reflect.TypeFor[json.RawMessage]() {
+		return "any"
+	}
+	switch t.Kind() {
+	case reflect.String:
+		return "string"
+	case reflect.Bool:
+		return "bool"
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		if t.PkgPath() == "time" {
+			return "duration"
+		}
+		return "int"
+	case reflect.Float32, reflect.Float64:
+		return "number"
+	case reflect.Slice, reflect.Array:
+		return "[]" + shape(t.Elem(), depth+1)
+	case reflect.Map:
+		return "map<" + shape(t.Key(), depth+1) + ", " + shape(t.Elem(), depth+1) + ">"
+	case reflect.Interface:
+		return "any"
+	case reflect.Struct:
+		if t.PkgPath() == "time" {
+			return "string"
+		}
+		if depth >= 1 {
+			return "object"
+		}
+		var fields []string
+		collectFields(t, depth, &fields)
+		return "{" + strings.Join(fields, ", ") + "}"
+	}
+	return "any"
+}
+
+func collectFields(t reflect.Type, depth int, out *[]string) {
+	for i := range t.NumField() {
+		f := t.Field(i)
+		tag := f.Tag.Get("json")
+		if tag == "-" || !f.IsExported() {
+			continue
+		}
+		name, opts, _ := strings.Cut(tag, ",")
+		if f.Anonymous && name == "" && f.Type.Kind() == reflect.Struct {
+			collectFields(f.Type, depth, out)
+			continue
+		}
+		if name == "" {
+			name = f.Name
+		}
+		if strings.Contains(opts, "omitempty") {
+			name += "?"
+		}
+		*out = append(*out, name+": "+shape(f.Type, depth+1))
+	}
 }

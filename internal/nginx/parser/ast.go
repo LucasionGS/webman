@@ -77,7 +77,13 @@ type Block struct {
 	Open     Span   `json:"open"`  // the `{`
 	Close    Span   `json:"close"` // the `}`
 	Children []Node `json:"-"`
+	Raw      bool   `json:"raw,omitempty"` // opaque body (e.g. `content_by_lua_block`); Children is nil
+
+	dir *Directive // the block directive that owns this block
 }
+
+// Directive returns the block directive that owns b.
+func (b *Block) Directive() *Directive { return b.dir }
 
 // Comment is a `#` comment running to the end of the line.
 type Comment struct {

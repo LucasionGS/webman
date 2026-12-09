@@ -5,7 +5,10 @@
 package system
 
 import (
+	"bufio"
 	"os"
+	osuser "os/user"
+	"strings"
 )
 
 // Family is the distro family, which decides the package manager.
@@ -26,14 +29,38 @@ type OSInfo struct {
 
 // DetectOS identifies the distro from /etc/arch-release, /etc/debian_version and /etc/os-release.
 func DetectOS() OSInfo {
-	// TODO(builder): parse /etc/os-release for ID and PRETTY_NAME.
 	info := OSInfo{Family: FamilyUnknown}
 	if _, err := os.Stat("/etc/arch-release"); err == nil {
 		info.Family = FamilyArch
 	} else if _, err := os.Stat("/etc/debian_version"); err == nil {
 		info.Family = FamilyDebian
 	}
+	info.ID, info.PrettyName = readOSRelease("/etc/os-release")
 	return info
+}
+
+// readOSRelease returns ID and PRETTY_NAME from an os-release file ("" when unreadable).
+func readOSRelease(path string) (id, pretty string) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", ""
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		key, value, ok := strings.Cut(strings.TrimSpace(sc.Text()), "=")
+		if !ok {
+			continue
+		}
+		value = strings.Trim(value, `"'`)
+		switch key {
+		case "ID":
+			id = value
+		case "PRETTY_NAME":
+			pretty = value
+		}
+	}
+	return id, pretty
 }
 
 // IsRoot reports whether the process runs with euid 0.
@@ -44,6 +71,8 @@ func CurrentUser() string {
 	if u := os.Getenv("SUDO_USER"); u != "" {
 		return u
 	}
-	// TODO(builder): os/user.Current().Username with $USER fallback.
+	if u, err := osuser.Current(); err == nil && u.Username != "" {
+		return u.Username
+	}
 	return os.Getenv("USER")
 }

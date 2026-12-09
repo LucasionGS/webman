@@ -17,6 +17,7 @@ import (
 	"context"
 	"io"
 	"os"
+	"strings"
 
 	"github.com/LucasionGS/webman/internal/app"
 	"github.com/LucasionGS/webman/internal/apperr"
@@ -99,7 +100,11 @@ func NewRoot(env *Env) *cobra.Command {
 		return nil
 	})
 	root.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
-		return apperr.Wrap(apperr.BadArgs, err, "Invalid option.").WithUsage()
+		msg := err.Error()
+		if msg != "" {
+			msg = strings.ToUpper(msg[:1]) + msg[1:]
+		}
+		return apperr.Wrap(apperr.BadArgs, err, "%s.", strings.TrimSuffix(msg, ".")).WithUsage()
 	})
 
 	pf := root.PersistentFlags()
@@ -142,6 +147,14 @@ func (e *Env) runRoot(cmd *cobra.Command, args []string) error {
 	a, err := e.App()
 	if err != nil {
 		return err
+	}
+	if !a.IsConfigured() {
+		initCmd, _, err := cmd.Root().Find([]string{"init"})
+		if err != nil || initCmd == nil || initCmd.RunE == nil {
+			return apperr.Failed("webman is not configured yet.").WithHint("Run `%s init`.", e.Name)
+		}
+		e.Print.Step("webman is not configured yet. Starting the setup...")
+		return initCmd.RunE(initCmd, nil)
 	}
 	return e.RunTUI(cmd.Context(), a)
 }
