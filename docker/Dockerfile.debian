@@ -1,0 +1,11 @@
+# Test image: nginx + MariaDB + PHP-FPM + certbot on Debian, with a non-root
+# "tester" user that has passwordless sudo (like the real servers).
+FROM debian:trixie-slim
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    nginx mariadb-server mariadb-client php-fpm certbot python3-certbot-nginx \
+    sudo git curl ca-certificates procps less vim-tiny \
+  && rm -rf /var/lib/apt/lists/*
+RUN useradd -m -s /bin/bash tester && echo "tester ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/tester
+COPY entrypoint.sh /entrypoint.sh
+RUN chmod 755 /entrypoint.sh
+ENTRYPOINT ["/entrypoint.sh"]

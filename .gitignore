@@ -1,0 +1,6 @@
+/dist/
+/webman
+*.test
+*.out
+.claude/handoff.md
+.claude/explainer/

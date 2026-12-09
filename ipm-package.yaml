@@ -1,0 +1,18 @@
+# Name of this package. Must match ^[a-z0-9\-]+$
+name: "webman"
+# Version of this package. Must match ^[0-9]+\.[0-9]+\.[0-9]+$
+version: "0.1.0"
+# Description of this package.
+description: "Manage nginx sites, logs, certificates, DNS and databases from a CLI and TUI"
+# Author of this package.
+author: "Lucasion"
+# Directory of the files to include in the package.
+# Can be a string (for any) or a map of platform to string. Platform can be "linux", "windows", or "any".
+dist:
+  linux_x64: "dist/linux_x64/bin"
+  linux_arm64: "dist/linux_arm64/bin"
+# Binary files that should be executable after installation. Relative to the dist directory.
+# Can be a list of strings (for any), or a map of platform to a list of strings. Platform can be "linux", "windows", or "any".
+bin:
+  linux_x64: ["webman", "wm"]
+  linux_arm64: ["webman", "wm"]

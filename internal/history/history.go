@@ -1,0 +1,130 @@
+// Package history records a snapshot of every path a privileged transaction
+// touches, so changes can be listed, diffed and rolled back.
+//
+// Two halves:
+//   - Store works directly on the filesystem and is used only by the root
+//     side of priv (the `__priv` helper or an in-process executor running as root).
+//   - Service is the user-facing API. It talks to the root side through the
+//     Backend interface, which priv.Executor implements.
+//
+// history must not import priv (priv imports history). Commands are stored as
+// plain argv slices for that reason.
+//
+// On-disk layout (Dir is config.History.Dir, root-owned, mode 0700):
+//
+//	<Dir>/<ID>/entry.json     Entry
+//	<Dir>/<ID>/files/<n>      content of Files[n] when it was a regular file
+package history
+
+import (
+	"context"
+	"time"
+)
+
+// Entry statuses.
+const (
+	StatusApplied    = "applied"     // transaction applied and validated
+	StatusRestored   = "restored"    // validation failed; the snapshot was restored automatically
+	StatusFailed     = "failed"      // applying failed midway; the snapshot was restored
+	StatusRolledBack = "rolled-back" // a later rollback restored this entry's snapshot
+)
+
+// Entry is one recorded transaction.
+type Entry struct {
+	// ID is sortable and unique: "<UTC yyyymmdd-hhmmss>-<op>", e.g. "20261209-144501-site.enable".
+	ID      string    `json:"id"`
+	Time    time.Time `json:"time"`
+	Op      string    `json:"op"`      // transaction label, e.g. "site.enable"
+	Summary string    `json:"summary"` // human sentence, e.g. "Enable site example.com"
+	User    string    `json:"user"`    // invoking user ($SUDO_USER under sudo)
+	Status  string    `json:"status"`  // one of the Status* constants
+
+	Files []FileSnapshot `json:"files"`
+
+	// Validate and Post are the transaction's validate/post commands as argv, replayed on rollback.
+	Validate [][]string `json:"validate,omitempty"`
+	Post     [][]string `json:"post,omitempty"`
+
+	RollbackOf string `json:"rollback_of,omitempty"` // ID of the entry this rollback restored; "" for normal changes
+}
+
+// File kinds for FileSnapshot.Kind.
+const (
+	KindFile    = "file"
+	KindSymlink = "symlink"
+	KindDir     = "dir"
+	KindMissing = "missing" // the path did not exist before the transaction
+)
+
+// FileSnapshot is the state of one path before the transaction.
+type FileSnapshot struct {
+	Path   string `json:"path"`
+	Kind   string `json:"kind"` // Kind* constant
+	Mode   uint32 `json:"mode"` // permission bits (fs.FileMode.Perm)
+	UID    int    `json:"uid"`
+	GID    int    `json:"gid"`
+	Target string `json:"target,omitempty"` // symlink target (KindSymlink)
+	Size   int64  `json:"size"`
+	SHA256 string `json:"sha256,omitempty"` // of the content (KindFile)
+	Stored string `json:"stored,omitempty"` // relative path of the saved content inside the entry dir, e.g. "files/0"
+}
+
+// Detail is an entry plus per-file before/after content for diffs.
+type Detail struct {
+	Entry
+	Diffs []FileDiff `json:"diffs"`
+}
+
+// FileDiff compares a snapshot with the path's current state.
+type FileDiff struct {
+	Path    string `json:"path"`
+	Before  string `json:"before"`  // snapshot content ("" when missing/symlink/dir/binary)
+	After   string `json:"after"`   // current content
+	Unified string `json:"unified"` // unified diff Before → After; "" when equal
+	Binary  bool   `json:"binary"`  // content not shown
+}
+
+// Backend is the root side of history, implemented by priv.Executor.
+type Backend interface {
+	// HistoryList returns all entries, newest first.
+	HistoryList(ctx context.Context) ([]Entry, error)
+	// HistoryGet returns one entry with diffs against the current files.
+	HistoryGet(ctx context.Context, id string) (*Detail, error)
+	// HistoryRollback restores an entry's snapshot as a new transaction (itself
+	// snapshotted, validated and post-processed) and returns the new entry.
+	// A failed validation restores the pre-rollback state and returns an apperr.Validation error.
+	HistoryRollback(ctx context.Context, id string) (*Entry, error)
+}
+
+// Service is the user-facing history API used by cli, tui and api.
+type Service struct {
+	backend Backend
+}
+
+// NewService creates a Service over a Backend (the priv executor).
+func NewService(b Backend) *Service {
+	return &Service{backend: b}
+}
+
+// List returns all entries, newest first.
+func (s *Service) List(ctx context.Context) ([]Entry, error) {
+	return s.backend.HistoryList(ctx)
+}
+
+// Get returns one entry with diffs. id "" or "latest" means the newest entry.
+func (s *Service) Get(ctx context.Context, id string) (*Detail, error) {
+	// TODO(builder): resolve "" / "latest"; unknown id → apperr.BadArgs with hint "Run `webman history` to list IDs."
+	panic("not implemented")
+}
+
+// Rollback restores the snapshot of entry id. id "" means the newest entry that is not itself rolled back.
+func (s *Service) Rollback(ctx context.Context, id string) (*Entry, error) {
+	// TODO(builder): resolve id, then s.backend.HistoryRollback.
+	panic("not implemented")
+}
+
+// UnifiedDiff returns a unified diff from a to b with the given file labels. Returns "" when equal.
+func UnifiedDiff(a, b, labelA, labelB string) string {
+	// TODO(builder): small Myers/LCS line diff with 3 lines of context.
+	panic("not implemented")
+}
