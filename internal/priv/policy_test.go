@@ -89,6 +89,7 @@ func TestArgRules(t *testing.T) {
 		{Name: "certbot", Args: []string{"certonly", "--nginx", "-d", "a.com", "-d", "www.a.com", "--non-interactive", "--agree-tos", "-m", "me@a.com"}},
 		{Name: "certbot", Args: []string{"certonly", "--webroot", "-w", "/var/www/a", "--domains=a.com,b.com", "--cert-name", "a.com"}},
 		{Name: "certbot", Args: []string{"renew", "--dry-run", "--quiet"}},
+		{Name: "certbot", Args: []string{"renew", "--no-random-sleep-on-renew", "--cert-name", "s.test", "--dry-run"}},
 		{Name: "certbot", Args: []string{"delete", "--cert-name", "a.com", "-n"}},
 		{Name: "journalctl", Args: []string{"-u", "nginx", "-n", "50", "--no-pager"}},
 	}

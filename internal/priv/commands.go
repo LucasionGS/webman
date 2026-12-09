@@ -195,6 +195,7 @@ var certbotCommands = []string{"certonly", "renew", "delete", "certificates"}
 var certbotFlags = []string{
 	"--nginx", "--webroot", "-n", "--non-interactive", "--agree-tos", "--no-eff-email", "--expand",
 	"--dry-run", "--staging", "--redirect", "--no-redirect", "--keep-until-expiring", "--force-renewal", "--quiet",
+	"--no-random-sleep-on-renew", // only skips the delay certbot adds without a TTY
 }
 
 // certbotValues are the allowed certbot options with a value, and the value's shape.

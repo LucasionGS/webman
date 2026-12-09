@@ -604,7 +604,8 @@ func (s *Service) RenewWith(ctx context.Context, req RenewRequest, sink progress
 	if err := s.requireCertbot(); err != nil {
 		return err
 	}
-	args := []string{"renew"}
+	// A manual renew has a user waiting; the certbot timer keeps its own random delay
+	args := []string{"renew", "--no-random-sleep-on-renew"}
 	if name != "" {
 		args = append(args, "--cert-name", name)
 	}
