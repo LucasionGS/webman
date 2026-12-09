@@ -108,6 +108,9 @@ func newRollbackCmd(e *Env) *cobra.Command {
 				return err
 			}
 			return e.Print.Result(entry, func() {
+				for _, n := range entry.Notes {
+					e.Print.Warn("%s", n)
+				}
 				e.Print.Done("Rolled back %s. The rollback is recorded as %s.", d.ID, entry.ID)
 			})
 		},
@@ -177,6 +180,9 @@ func (e *Env) printHistoryDetail(d *history.Detail) {
 		pairs = append(pairs, [2]string{"Note", "made with --no-snapshot; removed directory contents were not saved"})
 	}
 	e.Print.KeyValues(pairs)
+	for _, n := range d.Notes {
+		e.Print.Line("Note: %s", n)
+	}
 	e.Print.Line("\nFiles before the change:")
 	for _, f := range d.Files {
 		desc := f.Kind
@@ -185,6 +191,9 @@ func (e *Env) printHistoryDetail(d *history.Detail) {
 			desc = "symlink -> " + f.Target
 		case history.KindFile:
 			desc = fmt.Sprintf("file, %d bytes, mode %04o", f.Size, f.Mode)
+			if f.Skipped {
+				desc += ", content not snapshotted"
+			}
 		case history.KindMissing:
 			desc = "did not exist"
 		}
