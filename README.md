@@ -97,7 +97,7 @@ Running `webman` with no arguments in a terminal opens the TUI. Every command be
 
 ### Database admin
 - **Command:** `webman db create|drop <DB>` / `db user list|create|drop|grants|grant|revoke|passwd` / `db dump <DB> [-o FILE]` / `db import <DB> <FILE>`
-- **Description:** Creates databases and users (generated passwords are shown once), manages grants, and dumps or imports SQL. The password never ends up on the command line or on disk.
+- **Description:** Creates databases and users (generated passwords are shown once), manages grants, and dumps or imports SQL. webman hands your connection password to `mariadb-dump`/`mysqldump` through a pipe, so it never appears in the process list or on disk. To set a user's password yourself without it landing in your shell history, pipe it in with `--password-stdin`. Imports run the client in sandbox mode, so a dump can't run shell commands.
 
 ### Connection profiles
 - **Command:** `webman db profile add|list|remove|test`

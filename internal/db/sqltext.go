@@ -11,7 +11,7 @@ type Syntax struct {
 	IdentQuotes        string // characters that open quoted identifiers, e.g. "`"
 	HashComments       bool   // "# ..." is a line comment
 	BackslashEscapes   bool   // a backslash escapes the next character inside strings
-	ExecutableComments bool   // "/*! ... */" bodies are code (MySQL), not comments
+	ExecutableComments bool   // "/*! ... */" and "/*M! ... */" bodies are code (MySQL, MariaDB), not comments
 }
 
 // ANSISyntax is used for engines that don't implement SyntaxProvider.
@@ -54,9 +54,9 @@ func scan(sql string, syn Syntax, emit func(tok string, start int)) {
 		case c == '#' && syn.HashComments:
 			i = skipLine(sql, i)
 		case c == '/' && i+1 < n && sql[i+1] == '*':
-			if syn.ExecutableComments && i+2 < n && sql[i+2] == '!' && !inExec {
-				i += 3
-				for i < n && sql[i] >= '0' && sql[i] <= '9' { // version number, e.g. /*!50003
+			if open := execCommentOpen(sql[i:]); syn.ExecutableComments && open > 0 && !inExec {
+				i += open
+				for i < n && sql[i] >= '0' && sql[i] <= '9' { // version number, e.g. /*!50003 or /*M!100100
 					i++
 				}
 				inExec = true
@@ -88,6 +88,18 @@ func scan(sql string, syn Syntax, emit func(tok string, start int)) {
 			i++
 		}
 	}
+}
+
+// execCommentOpen returns the length of an executable comment opener at the
+// start of s ("/*!" for MySQL and MariaDB, "/*M!" for MariaDB only), or 0.
+func execCommentOpen(s string) int {
+	switch {
+	case strings.HasPrefix(s, "/*!"):
+		return 3
+	case strings.HasPrefix(s, "/*M!"), strings.HasPrefix(s, "/*m!"):
+		return 4
+	}
+	return 0
 }
 
 // skipLine returns the offset after the end of the line at i.

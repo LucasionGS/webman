@@ -101,7 +101,7 @@ type Conn interface {
 
 	// Dump writes an SQL dump of db to w (engine dump tool, run as the current user). Import reads SQL from r into db.
 	Dump(ctx context.Context, db string, w io.Writer, sink progress.Sink) error
-	Import(ctx context.Context, db string, r io.Reader, sink progress.Sink) error
+	Import(ctx context.Context, db string, r io.Reader, opts ImportOptions, sink progress.Sink) error
 }
 
 // ErrUnsupported is returned by Conn methods an engine doesn't implement.

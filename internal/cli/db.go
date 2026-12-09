@@ -1,14 +1,9 @@
 package cli
 
 import (
-	"bufio"
-	"compress/gzip"
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -349,10 +344,12 @@ func newDBCmd(e *Env) *cobra.Command {
 		})}
 	dumpCmd.Flags().StringVarP(&dump.Output, "output", "o", "", "Write to `FILE`")
 
+	var importOpts db.ImportOptions
 	importCmd := &cobra.Command{Use: "import <DB> <FILE>", Short: "Load an SQL file (\"-\" for stdin; .gz files are gunzipped)", Args: Args(2, 2),
 		RunE: run(func(cmd *cobra.Command, a *app.App, args []string) error {
-			return e.runDBImport(cmd, a, profile, args[0], args[1])
+			return e.runDBImport(cmd, a, profile, args[0], args[1], importOpts)
 		})}
+	importCmd.Flags().BoolVar(&importOpts.AllowClientCommands, "allow-client-commands", false, "Import even when the client can't disable shell commands (\\!) in the file")
 	//#endregion
 
 	cmd.AddCommand(
@@ -376,9 +373,10 @@ func newDBCmd(e *Env) *cobra.Command {
 // newDBUserCmd is `webman db user ...`.
 func (e *Env) newDBUserCmd(profile *string, run func(func(*cobra.Command, *app.App, []string) error) func(*cobra.Command, []string) error) *cobra.Command {
 	var opts struct {
-		Host       string
-		Password   string
-		Privileges []string
+		Host          string
+		Password      string
+		PasswordStdin bool
+		Privileges    []string
 	}
 	// user parses USER or USER@HOST (--host wins when given).
 	user := func(cmd *cobra.Command, arg string) db.User {
@@ -390,6 +388,16 @@ func (e *Env) newDBUserCmd(profile *string, run func(func(*cobra.Command, *app.A
 	}
 	newPassword := func(u db.User) (*db.NewPassword, error) {
 		res := &db.NewPassword{User: u, Password: opts.Password}
+		if opts.PasswordStdin {
+			if res.Password != "" {
+				return nil, apperr.BadArg("Pass either --password or --password-stdin, not both.").WithUsage()
+			}
+			pw, err := e.readSecret(true, "Password", "--password-stdin")
+			if err != nil {
+				return nil, err
+			}
+			res.Password = pw
+		}
 		if res.Password == "" && e.Interactive() {
 			pw, err := e.Prompt.Password("Password (empty = generate one)", "--password")
 			if err != nil {
@@ -504,7 +512,8 @@ func (e *Env) newDBUserCmd(profile *string, run func(func(*cobra.Command, *app.A
 		}
 		switch c.Name() {
 		case "create", "passwd":
-			c.Flags().StringVar(&opts.Password, "password", "", "`PASSWORD` (default: prompt in a terminal, else generate)")
+			c.Flags().StringVar(&opts.Password, "password", "", "The new `PASSWORD`; visible to other users in the process list and in shell history, so prefer --password-stdin")
+			c.Flags().BoolVar(&opts.PasswordStdin, "password-stdin", false, "Read the password from stdin (default: prompt in a terminal, else generate)")
 		case "grant", "revoke":
 			c.Flags().StringSliceVar(&opts.Privileges, "privileges", []string{"ALL"}, "`PRIVS` to grant or revoke")
 		}
@@ -616,15 +625,7 @@ func (e *Env) runRowChange(cmd *cobra.Command, a *app.App, profile string, ch db
 	})
 }
 
-// dbDumpResult is the --json result of `db dump -o FILE`.
-type dbDumpResult struct {
-	Database string `json:"database"`
-	File     string `json:"file"`
-	Bytes    int64  `json:"bytes"`
-	Gzip     bool   `json:"gzip"`
-}
-
-// runDBDump writes a dump to stdout or a file. A file is written to a temp name and renamed when complete.
+// runDBDump writes a dump to stdout, or through the service to a file (asking before overwriting one).
 func (e *Env) runDBDump(cmd *cobra.Command, a *app.App, profile, database, output string) error {
 	ctx := cmd.Context()
 	if output == "" || output == "-" {
@@ -633,74 +634,35 @@ func (e *Env) runDBDump(cmd *cobra.Command, a *app.App, profile, database, outpu
 		}
 		return a.DB.Dump(ctx, profile, database, e.Out, e.Print.Sink())
 	}
-	if _, err := os.Stat(output); err == nil {
-		if ok, err := e.Prompt.Confirm(fmt.Sprintf("Overwrite %s?", output)); err != nil || !ok {
-			return e.cancelled(err)
+	res, err := a.DB.DumpToFile(ctx, profile, database, output, e.Flags.Yes, e.Print.Sink())
+	if errors.Is(err, db.ErrFileExists) && e.Interactive() {
+		if ok, cerr := e.Prompt.Confirm(fmt.Sprintf("Overwrite %s?", output)); cerr != nil || !ok {
+			return e.cancelled(cerr)
 		}
+		res, err = a.DB.DumpToFile(ctx, profile, database, output, true, e.Print.Sink())
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(output), "."+filepath.Base(output)+".*.part") // mode 0600: dumps hold data
 	if err != nil {
-		return apperr.Wrap(apperr.General, err, "Failed to create %s.", output)
+		return err
 	}
-	defer os.Remove(tmp.Name())
-	bw := bufio.NewWriterSize(tmp, 1<<20)
-	var w io.Writer = bw
-	gz := strings.HasSuffix(output, ".gz")
-	var zw *gzip.Writer
-	if gz {
-		zw = gzip.NewWriter(bw)
-		w = zw
-	}
-	dumpErr := a.DB.Dump(ctx, profile, database, w, e.Print.Sink())
-	var closeErrs []error
-	if zw != nil {
-		closeErrs = append(closeErrs, zw.Close())
-	}
-	closeErrs = append(closeErrs, bw.Flush(), tmp.Close())
-	if dumpErr != nil {
-		return dumpErr
-	}
-	if err := errors.Join(closeErrs...); err != nil {
-		return apperr.Wrap(apperr.General, err, "Failed to write %s.", output)
-	}
-	if err := os.Rename(tmp.Name(), output); err != nil {
-		return apperr.Wrap(apperr.General, err, "Failed to move the dump to %s.", output)
-	}
-	fi, err := os.Stat(output)
-	if err != nil {
-		return apperr.Wrap(apperr.General, err, "Failed to read %s.", output)
-	}
-	res := dbDumpResult{Database: database, File: output, Bytes: fi.Size(), Gzip: gz}
-	return e.Print.Result(res, func() { e.Print.Done("Dumped %s to %s (%s).", database, output, dbSize(res.Bytes)) })
+	return e.Print.Result(res, func() { e.Print.Done("Dumped %s to %s (%s).", database, res.File, dbSize(res.Bytes)) })
 }
 
-// runDBImport loads a file (or stdin) into a database after confirming.
-func (e *Env) runDBImport(cmd *cobra.Command, a *app.App, profile, database, file string) error {
-	var r io.Reader = e.In
-	label := "stdin"
-	if file != "-" {
-		f, err := os.Open(file)
-		if errors.Is(err, fs.ErrNotExist) {
-			return apperr.BadArg("File %s does not exist.", file)
-		}
-		if err != nil {
-			return apperr.Wrap(apperr.General, err, "Failed to open %s.", file)
-		}
-		defer f.Close()
-		r, label = f, file
-	}
-	if strings.HasSuffix(file, ".gz") {
-		zr, err := gzip.NewReader(bufio.NewReader(r))
-		if err != nil {
-			return apperr.Wrap(apperr.BadArgs, err, "%s is not a valid gzip file.", label)
-		}
-		defer zr.Close()
-		r = zr
+// runDBImport confirms, then loads a file (or stdin) into a database.
+func (e *Env) runDBImport(cmd *cobra.Command, a *app.App, profile, database, file string, opts db.ImportOptions) error {
+	label := file
+	if file == "-" {
+		label = "stdin"
 	}
 	if ok, err := e.Prompt.Confirm(fmt.Sprintf("Import %s into database %s? Tables in the file replace existing tables with the same names.", label, database)); err != nil || !ok {
 		return e.cancelled(err)
 	}
-	if err := a.DB.Import(cmd.Context(), profile, database, r, e.Print.Sink()); err != nil {
+	var err error
+	if file == "-" {
+		err = a.DB.Import(cmd.Context(), profile, database, e.In, opts, e.Print.Sink())
+	} else {
+		err = a.DB.ImportFile(cmd.Context(), profile, database, file, opts, e.Print.Sink())
+	}
+	if err != nil {
 		return err
 	}
 	return e.Print.Result(map[string]string{"database": database, "file": label}, func() { e.Print.Done("Imported %s into %s.", label, database) })

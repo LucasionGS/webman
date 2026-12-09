@@ -195,6 +195,22 @@ type User struct {
 	Host string `json:"host,omitempty"` // e.g. "localhost", "%"
 }
 
+// ImportOptions tune Import.
+type ImportOptions struct {
+	// AllowClientCommands imports with a client that can't disable its client
+	// commands (`\! shell`, `\. file`), so such lines in the file would run.
+	// Without it, such a client is refused.
+	AllowClientCommands bool `json:"allow_client_commands,omitempty"`
+}
+
+// DumpFile is the result of Service.DumpToFile.
+type DumpFile struct {
+	Database string `json:"database"`
+	File     string `json:"file"`
+	Bytes    int64  `json:"bytes"`
+	Gzip     bool   `json:"gzip"`
+}
+
 // NewPassword is the result of creating a user or changing a password. The
 // password is shown once and never stored by webman.
 type NewPassword struct {

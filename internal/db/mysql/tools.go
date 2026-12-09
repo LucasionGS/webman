@@ -12,6 +12,7 @@ import (
 	"sync"
 
 	"github.com/LucasionGS/webman/internal/apperr"
+	"github.com/LucasionGS/webman/internal/db"
 	"github.com/LucasionGS/webman/internal/progress"
 	"github.com/LucasionGS/webman/internal/system"
 )
@@ -240,8 +241,30 @@ func (c *Conn) Dump(ctx context.Context, database string, w io.Writer, sink prog
 	return nil
 }
 
-// Import implements db.Conn (mariadb | mysql <db> < r).
-func (c *Conn) Import(ctx context.Context, database string, r io.Reader, sink progress.Sink) error {
+// clientGuard returns the flag that stops the client from running client
+// commands from its input (`\!` shell, `\.` source, ...), or "" when this
+// client has none: --sandbox on MariaDB 10.5.25+ / 11.x, --system-command=OFF
+// on MySQL 8.0.40+.
+func clientGuard(ctx context.Context, tool string) string {
+	res, err := system.Run(ctx, system.RunOptions{}, tool, "--help")
+	if err != nil || res == nil {
+		return ""
+	}
+	help := res.Combined()
+	switch {
+	case strings.Contains(help, "--sandbox"):
+		return "--sandbox"
+	case strings.Contains(help, "--system-command"):
+		return "--system-command=OFF"
+	}
+	return ""
+}
+
+// Import implements db.Conn (mariadb | mysql <db> < r). The client runs with
+// its client commands disabled, because a dump can contain `\! <shell command>`
+// lines that would otherwise run as the importing user. A client that can't
+// disable them is refused unless opts.AllowClientCommands is set.
+func (c *Conn) Import(ctx context.Context, database string, r io.Reader, opts db.ImportOptions, sink progress.Sink) error {
 	if err := validName("database", database, 64); err != nil {
 		return err
 	}
@@ -252,9 +275,19 @@ func (c *Conn) Import(ctx context.Context, database string, r io.Reader, sink pr
 	if err := c.requireDatabase(ctx, database); err != nil {
 		return err
 	}
+	args := []string{"--batch"}
+	if guard := clientGuard(ctx, tool); guard != "" {
+		args = append(args, guard)
+	} else if !opts.AllowClientCommands {
+		return apperr.BadArg("%s can't be told to ignore client commands, so an SQL file containing `\\! <command>` would run that shell command as you.", tool).
+			WithHint("Upgrade the client (MariaDB 10.5.25+ or MySQL 8.0.40+), or pass --allow-client-commands if you trust the file.")
+	} else {
+		sink.Step(fmt.Sprintf("Warning: %s can't disable client commands; shell commands (\\!) in the file will run as you.", tool))
+	}
+	args = append(args, database)
 	sink.Step(fmt.Sprintf("Importing into %s with %s...", database, tool))
 	in := &countingReader{r: r, countingWriter: countingWriter{sink: sink, label: "Read", next: progressEvery}}
-	if err := c.runTool(ctx, tool, []string{"--batch", database}, in, io.Discard, sink); err != nil {
+	if err := c.runTool(ctx, tool, args, in, io.Discard, sink); err != nil {
 		return err
 	}
 	sink.Step(fmt.Sprintf("Imported %.1f MB into %s.", float64(in.n)/(1<<20), database))

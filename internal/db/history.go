@@ -14,9 +14,15 @@ import (
 	"github.com/LucasionGS/webman/internal/apperr"
 )
 
-// secretLiteral matches password literals in account statements, e.g.
-// IDENTIFIED BY 'secret', IDENTIFIED BY PASSWORD '*hash', PASSWORD('secret').
-var secretLiteral = regexp.MustCompile(`(?i)(IDENTIFIED\s+(?:BY|VIA\s+\w+\s+USING)\s+(?:PASSWORD\s+)?|PASSWORD\s*\(\s*)('(?:[^'\\]|\\.|'')*'|"(?:[^"\\]|\\.|"")*")`)
+// secretLiteral matches the password literal of account statements:
+//
+//	IDENTIFIED BY [PASSWORD] '...'                    (MySQL, MariaDB)
+//	IDENTIFIED WITH|VIA plugin BY|AS|USING '...'      (MySQL 8 WITH, MariaDB VIA)
+//	... OR plugin USING '...'                         (MariaDB auth chains)
+//	PASSWORD('...')                                   (old MySQL, MariaDB)
+//	SET PASSWORD [FOR account] = '...'
+//	ALTER USER ... IDENTIFIED BY '...' REPLACE '...'  (MySQL 8 current password)
+var secretLiteral = regexp.MustCompile(`(?i)(IDENTIFIED\s+BY\s+(?:PASSWORD\s+)?|IDENTIFIED\s+(?:VIA|WITH)\s+\S+\s+(?:BY|AS|USING)\s+|\bOR\s+\S+\s+USING\s+|PASSWORD\s*\(\s*|\bSET\s+PASSWORD\b[^=;]*=\s*|\bREPLACE\s+)('(?:[^'\\]|\\.|'')*'|"(?:[^"\\]|\\.|"")*")`)
 
 // redactSQL hides password literals before a statement is written to the history file.
 func redactSQL(sql string) string {

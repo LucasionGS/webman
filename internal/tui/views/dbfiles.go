@@ -1,18 +1,14 @@
 package views
 
 import (
-	"bufio"
-	"compress/gzip"
 	"context"
+	"errors"
 	"fmt"
-	"io"
-	"os"
-	Path "path/filepath"
-	"strings"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/LucasionGS/webman/internal/apperr"
+	"github.com/LucasionGS/webman/internal/db"
 	"github.com/LucasionGS/webman/internal/progress"
 	"github.com/LucasionGS/webman/internal/tui/ui"
 )
@@ -50,53 +46,40 @@ func (v *Databases) openImport(database string) tea.Cmd {
 	return nil
 }
 
-// runDump writes the dump to a temporary file next to the target and renames it when complete.
+// runDump writes the dump through the service (temp file, atomic rename, gzip by
+// extension). An existing file is only replaced after a confirmation.
 func (v *Databases) runDump(output string) tea.Cmd {
+	return v.dumpTo(output, false)
+}
+
+// dumpTo runs the dump task; overwrite replaces an existing file.
+func (v *Databases) dumpTo(output string, overwrite bool) tea.Cmd {
 	v.form = nil
 	a, profile, database := v.ctx.App, v.profile, v.database
 	return ui.Msg(ui.TaskMsg{
 		Title: "Dumping " + database,
 		Run: func(ctx context.Context, sink progress.Sink) error {
-			tmp, err := os.CreateTemp(Path.Dir(output), "."+Path.Base(output)+".*.part")
+			res, err := a.DB.DumpToFile(ctx, profile, database, output, overwrite, sink)
 			if err != nil {
-				return apperr.Wrap(apperr.General, err, "Failed to create %s.", output)
+				return err
 			}
-			defer os.Remove(tmp.Name())
-			bw := bufio.NewWriterSize(tmp, 1<<20)
-			var w io.Writer = bw
-			var zw *gzip.Writer
-			if strings.HasSuffix(output, ".gz") {
-				zw = gzip.NewWriter(bw)
-				w = zw
-			}
-			dumpErr := a.DB.Dump(ctx, profile, database, w, sink)
-			if zw != nil {
-				if err := zw.Close(); err != nil && dumpErr == nil {
-					dumpErr = err
-				}
-			}
-			if err := bw.Flush(); err != nil && dumpErr == nil {
-				dumpErr = err
-			}
-			if err := tmp.Close(); err != nil && dumpErr == nil {
-				dumpErr = err
-			}
-			if dumpErr != nil {
-				return dumpErr
-			}
-			if err := os.Rename(tmp.Name(), output); err != nil {
-				return apperr.Wrap(apperr.General, err, "Failed to move the dump to %s.", output)
-			}
-			sink.Step("Wrote " + output)
+			sink.Step("Wrote " + res.File)
 			return nil
 		},
 		Done: func(err error) tea.Msg {
+			if errors.Is(err, db.ErrFileExists) {
+				return ui.ConfirmMsg{
+					Question: fmt.Sprintf("Overwrite %s?", output),
+					Detail:   "The file already exists.",
+					OnYes:    func() tea.Cmd { return v.dumpTo(output, true) },
+				}
+			}
 			return dbDoneMsg{text: "Dumped " + database + " to " + output + ".", err: err}
 		},
 	})
 }
 
-// runImport confirms, then loads the file in the task modal.
+// runImport confirms, then loads the file (.gz is decompressed) in the task modal.
 func (v *Databases) runImport(file string) tea.Cmd {
 	v.form = nil
 	a, profile, database := v.ctx.App, v.profile, v.database
@@ -107,21 +90,7 @@ func (v *Databases) runImport(file string) tea.Cmd {
 			return ui.Msg(ui.TaskMsg{
 				Title: "Importing into " + database,
 				Run: func(ctx context.Context, sink progress.Sink) error {
-					f, err := os.Open(file)
-					if err != nil {
-						return apperr.BadArg("Cannot open %s: %v.", file, err)
-					}
-					defer f.Close()
-					var r io.Reader = bufio.NewReader(f)
-					if strings.HasSuffix(file, ".gz") {
-						zr, err := gzip.NewReader(r)
-						if err != nil {
-							return apperr.Wrap(apperr.BadArgs, err, "%s is not a valid gzip file.", file)
-						}
-						defer zr.Close()
-						r = zr
-					}
-					return a.DB.Import(ctx, profile, database, r, sink)
+					return a.DB.ImportFile(ctx, profile, database, file, db.ImportOptions{}, sink)
 				},
 				Done: func(err error) tea.Msg {
 					return dbDoneMsg{text: "Imported " + file + " into " + database + ".", err: err, reload: "tables"}

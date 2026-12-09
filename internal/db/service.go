@@ -614,8 +614,8 @@ func (s *Service) Dump(ctx context.Context, profile, db string, w io.Writer, sin
 	return c.Dump(ctx, db, w, progress.Or(sink))
 }
 
-// Import loads SQL from r into db.
-func (s *Service) Import(ctx context.Context, profile, db string, r io.Reader, sink progress.Sink) error {
+// Import loads SQL from r into db. See ImportOptions for client commands in the input.
+func (s *Service) Import(ctx context.Context, profile, db string, r io.Reader, opts ImportOptions, sink progress.Sink) error {
 	if db == "" {
 		return apperr.BadArg("No database given.").WithUsage()
 	}
@@ -623,7 +623,7 @@ func (s *Service) Import(ctx context.Context, profile, db string, r io.Reader, s
 	if err != nil {
 		return err
 	}
-	return c.Import(ctx, db, r, progress.Or(sink))
+	return c.Import(ctx, db, r, opts, progress.Or(sink))
 }
 
 //#endregion
