@@ -59,6 +59,8 @@ func newCertCmd(e *Env) *cobra.Command {
 		Staging     bool
 		DryRun      bool
 		Server      string
+		NoRedirect  bool
+		NoInstall   bool
 	}
 	issueCmd := &cobra.Command{Use: "issue <SITE>", Short: "Issue a certificate for a site", Args: Args(1, 1), RunE: run(func(ctx context.Context, a *app.App, args []string) error {
 		if ok, _ := a.Certs.Installed(); !ok {
@@ -73,6 +75,9 @@ func newCertCmd(e *Env) *cobra.Command {
 			Staging: issue.Staging,
 			DryRun:  issue.DryRun,
 			Server:  issue.Server,
+
+			NoRedirect: issue.NoRedirect,
+			NoInstall:  issue.NoInstall,
 		}
 		if issue.Webroot || issue.WebrootPath != "" {
 			req.Method = certs.MethodWebroot
@@ -105,8 +110,33 @@ func newCertCmd(e *Env) *cobra.Command {
 	f.BoolVar(&issue.DryRun, "dry-run", false, "Test without saving a certificate")
 	f.StringVar(&issue.Server, "server", "", "ACME directory `URL`")
 	_ = f.MarkHidden("server")
+	f.BoolVar(&issue.NoRedirect, "no-redirect", false, "Don't add an http to https redirect")
+	f.BoolVar(&issue.NoInstall, "no-install", false, "Only obtain the certificate; leave the vhost alone")
 
-	var renew struct{ DryRun bool }
+	var install struct {
+		CertName   string
+		NoRedirect bool
+	}
+	installCmd := &cobra.Command{Use: "install <SITE>", Short: "Install a certificate into a site's vhost", Args: Args(1, 1), RunE: run(func(ctx context.Context, a *app.App, args []string) error {
+		res, err := a.Certs.Install(ctx, certs.InstallRequest{Site: args[0], CertName: install.CertName, NoRedirect: install.NoRedirect}, e.Print.Sink())
+		if err != nil {
+			return err
+		}
+		return e.Print.Result(res, func() {
+			if !res.Changed {
+				e.Print.Done("Site %s already uses certificate %s.", res.Site, res.Cert)
+				return
+			}
+			e.Print.Done("Installed certificate %s into site %s.", res.Cert, res.Site)
+		})
+	})}
+	installCmd.Flags().StringVar(&install.CertName, "cert-name", "", "Certificate `NAME` (default: the one covering the site's domains)")
+	installCmd.Flags().BoolVar(&install.NoRedirect, "no-redirect", false, "Don't add an http to https redirect")
+
+	var renew struct {
+		DryRun bool
+		Server string
+	}
 	renewCmd := &cobra.Command{Use: "renew [SITE]", Short: "Renew one or all certificates", Args: Args(0, 1), RunE: run(func(ctx context.Context, a *app.App, args []string) error {
 		name := ""
 		if len(args) == 1 {
@@ -116,7 +146,7 @@ func newCertCmd(e *Env) *cobra.Command {
 			}
 			name = cert.Name
 		}
-		if err := a.Certs.Renew(ctx, name, renew.DryRun, e.Print.Sink()); err != nil {
+		if err := a.Certs.RenewWith(ctx, certs.RenewRequest{Name: name, DryRun: renew.DryRun, Server: renew.Server}, e.Print.Sink()); err != nil {
 			return err
 		}
 		return e.Print.Result(certAction{Name: name, Action: "renewed", DryRun: renew.DryRun}, func() {
@@ -128,6 +158,8 @@ func newCertCmd(e *Env) *cobra.Command {
 		})
 	})}
 	renewCmd.Flags().BoolVar(&renew.DryRun, "dry-run", false, "Test renewal without saving")
+	renewCmd.Flags().StringVar(&renew.Server, "server", "", "ACME directory `URL`")
+	_ = renewCmd.Flags().MarkHidden("server")
 
 	deleteCmd := &cobra.Command{Use: "delete <SITE>", Aliases: []string{"rm"}, Short: "Delete a certificate", Args: Args(1, 1), RunE: run(func(ctx context.Context, a *app.App, args []string) error {
 		cert, err := siteCert(ctx, e, a, args[0])
@@ -152,7 +184,7 @@ func newCertCmd(e *Env) *cobra.Command {
 		return e.Print.Result(certAction{Name: cert.Name, Action: "deleted"}, func() { e.Print.Done("Deleted certificate %s.", cert.Name) })
 	})}
 
-	cmd.AddCommand(listCmd, statusCmd, issueCmd, renewCmd, deleteCmd)
+	cmd.AddCommand(listCmd, statusCmd, issueCmd, installCmd, renewCmd, deleteCmd)
 	return cmd
 }
 

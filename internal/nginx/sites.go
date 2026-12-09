@@ -128,6 +128,12 @@ func checkSyntax(name string, content []byte) error {
 // WriteSite implements webserver.Server. Parses content first and returns
 // apperr.Validation with the syntax error before touching sudo.
 func (n *Nginx) WriteSite(ctx context.Context, name string, content []byte) (*priv.Result, error) {
+	return n.WriteSiteAs(ctx, name, content, "site.write", "")
+}
+
+// WriteSiteAs is WriteSite with its own history operation and summary, for
+// workflows (certificate install) that should appear as their own entry. An empty summary is "Edit site <name>".
+func (n *Nginx) WriteSiteAs(ctx context.Context, name string, content []byte, op, summary string) (*priv.Result, error) {
 	e, err := n.find(ctx, name)
 	if err != nil {
 		return nil, err
@@ -135,7 +141,10 @@ func (n *Nginx) WriteSite(ctx context.Context, name string, content []byte) (*pr
 	if err := checkSyntax(e.file.Name, content); err != nil {
 		return nil, err
 	}
-	tx := priv.NewTransaction("site.write", "Edit site "+e.file.Name)
+	if summary == "" {
+		summary = "Edit site " + e.file.Name
+	}
+	tx := priv.NewTransaction(op, summary)
 	tx.Write(e.file.Path, content, 0)
 	return n.finish(ctx, tx)
 }

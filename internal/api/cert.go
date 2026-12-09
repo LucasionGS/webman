@@ -7,7 +7,7 @@ import (
 	"github.com/LucasionGS/webman/internal/certs"
 )
 
-// registerCert registers the cert area. Methods: cert.list, cert.status, cert.issue, cert.renew, cert.delete, cert.timer.
+// registerCert registers the cert area. Methods: cert.list, cert.status, cert.issue, cert.install, cert.renew, cert.delete, cert.timer.
 func registerCert(r *Registry, a *app.App) {
 	Register(r, "cert.list", "List certbot certificates (and certificates vhosts use outside certbot) with expiry and the sites using them.", Options{}, func(ctx context.Context, p None) ([]certs.Cert, error) {
 		return a.Certs.List(ctx)
@@ -18,8 +18,11 @@ func registerCert(r *Registry, a *app.App) {
 	Register(r, "cert.issue", "Issue a certificate for a site with certbot. Returns null for a dry run.", Options{Mutating: true}, func(ctx context.Context, p certs.IssueRequest) (*certs.Cert, error) {
 		return a.Certs.Issue(ctx, p, nil)
 	})
+	Register(r, "cert.install", "Install a certbot certificate into a site's vhost (TLS listeners, certificate lines, http to https redirect).", Options{Mutating: true}, func(ctx context.Context, p certs.InstallRequest) (*certs.InstallResult, error) {
+		return a.Certs.Install(ctx, p, nil)
+	})
 	Register(r, "cert.renew", "Renew one certificate (name) or all of them, optionally as a dry run.", Options{Mutating: true}, func(ctx context.Context, p CertRenewParams) (*CertAction, error) {
-		if err := a.Certs.Renew(ctx, p.Name, p.DryRun, nil); err != nil {
+		if err := a.Certs.RenewWith(ctx, certs.RenewRequest{Name: p.Name, DryRun: p.DryRun, Server: p.Server}, nil); err != nil {
 			return nil, err
 		}
 		return &CertAction{Name: p.Name, Action: "renewed", DryRun: p.DryRun}, nil
@@ -44,6 +47,7 @@ type CertSiteParams struct {
 type CertRenewParams struct {
 	Name   string `json:"name,omitempty"` // lineage name; "" = all
 	DryRun bool   `json:"dry_run,omitempty"`
+	Server string `json:"server,omitempty"` // ACME directory URL, for test CAs
 }
 
 // CertNameParams names a certbot lineage.

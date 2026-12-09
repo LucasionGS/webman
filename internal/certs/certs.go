@@ -13,7 +13,10 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -36,6 +39,9 @@ const (
 	MethodNginx   = "nginx"
 	MethodWebroot = "webroot"
 )
+
+// EnvACMEServer names the environment variable that sets the ACME directory URL when a request has none (test CAs).
+const EnvACMEServer = "WEBMAN_ACME_SERVER"
 
 // Cert statuses.
 const (
@@ -92,7 +98,34 @@ type IssueRequest struct {
 	Email   string   `json:"email,omitempty"`   // "" = config.Certbot.Email; still "" = fails with BadArgs and a hint
 	Staging bool     `json:"staging,omitempty"`
 	DryRun  bool     `json:"dry_run,omitempty"`
-	Server  string   `json:"server,omitempty"` // ACME directory URL (--server), for Pebble in e2e tests
+	Server  string   `json:"server,omitempty"` // ACME directory URL (--server), for Pebble in e2e tests; "" = $WEBMAN_ACME_SERVER, then certbot's default
+
+	NoRedirect bool `json:"no_redirect,omitempty"` // don't add an http→https redirect server when installing
+	NoInstall  bool `json:"no_install,omitempty"`  // only obtain the certificate; leave the vhost alone
+}
+
+// InstallRequest installs an existing lineage into a site's vhost.
+type InstallRequest struct {
+	Site       string `json:"site"`
+	CertName   string `json:"cert_name,omitempty"` // lineage; "" = the one that covers the site's domains
+	NoRedirect bool   `json:"no_redirect,omitempty"`
+	Webroot    string `json:"webroot,omitempty"` // keep this directory serving /.well-known/acme-challenge/ in the redirect server
+}
+
+// InstallResult reports what Install changed in the vhost.
+type InstallResult struct {
+	Site     string   `json:"site"`
+	Cert     string   `json:"cert"`    // lineage name
+	Changed  bool     `json:"changed"` // false = the vhost already used the certificate
+	Redirect bool     `json:"redirect"`
+	Changes  []string `json:"changes"`
+}
+
+// RenewRequest asks certbot to renew certificates.
+type RenewRequest struct {
+	Name   string `json:"name,omitempty"` // lineage; "" = all
+	DryRun bool   `json:"dry_run,omitempty"`
+	Server string `json:"server,omitempty"` // ACME directory URL (--server), for Pebble in e2e tests
 }
 
 // RenewTimer describes the automatic renewal setup.
@@ -343,6 +376,7 @@ func (s *Service) Issue(ctx context.Context, req IssueRequest, sink progress.Sin
 	}
 
 	args := []string{"--non-interactive", "--agree-tos", "--no-eff-email", "-m", email, "--expand", "--cert-name", domains[0]}
+	webroot := ""
 	switch method {
 	case MethodNginx:
 		args = append([]string{"certonly", "--nginx"}, args...)
@@ -355,6 +389,7 @@ func (s *Service) Issue(ctx context.Context, req IssueRequest, sink progress.Sin
 			return nil, apperr.BadArg("Site %s has no web root for the webroot method.", site.Name).
 				WithHint("Pass the directory with --webroot-path, or use the nginx method.")
 		}
+		webroot = root
 		args = append([]string{"certonly", "--webroot", "-w", root}, args...)
 	default:
 		return nil, apperr.BadArg("Unknown certbot method %q.", method).WithHint("Use %q or %q.", MethodNginx, MethodWebroot)
@@ -367,6 +402,9 @@ func (s *Service) Issue(ctx context.Context, req IssueRequest, sink progress.Sin
 	}
 	if req.DryRun {
 		args = append(args, "--dry-run")
+	}
+	if req.Server == "" {
+		req.Server = os.Getenv(EnvACMEServer)
 	}
 	if req.Server != "" {
 		args = append(args, "--server", req.Server)
@@ -388,15 +426,180 @@ func (s *Service) Issue(ctx context.Context, req IssueRequest, sink progress.Sin
 		return nil, err
 	}
 	for i := range list {
-		if list[i].Name == domains[0] && !list[i].External {
+		if list[i].Name != domains[0] || list[i].External {
+			continue
+		}
+		if req.NoInstall {
 			return &list[i], nil
 		}
+		ireq := InstallRequest{Site: site.Name, CertName: list[i].Name, NoRedirect: req.NoRedirect}
+		if method == MethodWebroot {
+			ireq.Webroot = webroot
+		}
+		res, err := s.Install(ctx, ireq, sink)
+		if err != nil {
+			ae := apperr.From(err)
+			wrapped := apperr.Wrap(ae.Code, err, "The certificate was issued, but installing it into %s failed: %s", site.Name, ae.Message).
+				WithHint("Fix the problem, then run `webman cert install %s`.", site.Name)
+			wrapped.Detail = ae.Detail
+			return &list[i], wrapped
+		}
+		list[i].Sites = appendMissing(list[i].Sites, res.Site)
+		return &list[i], nil
 	}
 	return nil, apperr.Failed("certbot finished, but the certificate %s was not found in %s.", domains[0], LiveDir)
 }
 
+// appendMissing appends v unless the slice has it.
+func appendMissing(list []string, v string) []string {
+	if slices.Contains(list, v) {
+		return list
+	}
+	return append(list, v)
+}
+
+// labeledWriter is implemented by web servers that can record a site write under its own history entry.
+type labeledWriter interface {
+	WriteSiteAs(ctx context.Context, name string, content []byte, op, summary string) (*priv.Result, error)
+}
+
+// nginxVersion matches the version in `nginx -V`.
+var nginxVersion = regexp.MustCompile(`nginx/(\d+)\.(\d+)\.(\d+)`)
+
+// http2Directive reports whether nginx is at least 1.25.1, which replaced `listen ... http2` with `http2 on;`.
+// An unreadable version counts as older: the listen parameter still works on new releases.
+func (s *Service) http2Directive(ctx context.Context) bool {
+	bin := s.cfg.Nginx.Binary
+	if bin == "" {
+		bin = "nginx"
+	}
+	path, ok := system.Which(bin)
+	if !ok {
+		return false
+	}
+	res, err := system.Run(ctx, system.RunOptions{}, path, "-V")
+	if err != nil {
+		return false
+	}
+	m := nginxVersion.FindStringSubmatch(res.Combined())
+	if m == nil {
+		return false
+	}
+	var v [3]int
+	for i := range v {
+		v[i], _ = strconv.Atoi(m[i+1])
+	}
+	return v[0] > 1 || (v[0] == 1 && (v[1] > 25 || (v[1] == 25 && v[2] >= 1)))
+}
+
+// exists reports whether a file exists (read through priv, so /etc/letsencrypt works).
+func (s *Service) exists(ctx context.Context, path string) bool {
+	_, err := s.exec.Stat(ctx, path)
+	return err == nil
+}
+
+// Install points a site's vhost at a certbot lineage: TLS listeners, certificate lines, and (unless
+// NoRedirect) a server redirecting http to https. The edit is one validated transaction ("cert.install" in
+// `webman history`), so a config that fails `nginx -t` is restored.
+func (s *Service) Install(ctx context.Context, req InstallRequest, sink progress.Sink) (*InstallResult, error) {
+	sink = progress.Or(sink)
+	site, err := s.server.Site(ctx, req.Site)
+	if err != nil {
+		return nil, err
+	}
+	list, err := s.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var cert *Cert
+	for i := range list {
+		c := &list[i]
+		if c.External || c.Status == StatusInvalid {
+			continue
+		}
+		if req.CertName != "" {
+			if c.Name == req.CertName {
+				cert = c
+			}
+			continue
+		}
+		// Several lineages may cover the site; the one named after it wins.
+		if coversAll(c.Domains, site.Domains()) && (cert == nil || c.Name == site.Name) {
+			cert = c
+		}
+	}
+	if cert == nil {
+		if req.CertName != "" {
+			return nil, apperr.BadArg("Certificate not found: %s.", req.CertName).WithHint("List the certbot certificates with `webman cert list`.")
+		}
+		return nil, apperr.BadArg("No certbot certificate covers the domains of %s.", site.Name).
+			WithHint("Issue one with `webman cert issue %s`, or name a lineage with --cert-name.", site.Name)
+	}
+
+	src, err := s.server.ReadSite(ctx, site.Name)
+	if err != nil {
+		return nil, err
+	}
+	edit, err := editVhost(site.Name, src, vhostOptions{
+		Lineage:  cert.Name,
+		Domains:  cert.Domains,
+		Redirect: !req.NoRedirect,
+		Webroot:  req.Webroot,
+		HTTP2On:  s.http2Directive(ctx),
+		Options:  s.exists(ctx, OptionsSSLFile),
+		DHParam:  s.exists(ctx, DHParamFile),
+	})
+	if err != nil {
+		return nil, err
+	}
+	res := &InstallResult{Site: site.Name, Cert: cert.Name, Changed: edit.Changed, Redirect: edit.Redirect, Changes: edit.Changes}
+	if res.Changes == nil {
+		res.Changes = []string{}
+	}
+	if !edit.Changed {
+		return res, nil
+	}
+	sink.Step(fmt.Sprintf("Installing certificate %s into site %s...", cert.Name, site.Name))
+	summary := fmt.Sprintf("Install certificate %s into site %s", cert.Name, site.Name)
+	if w, ok := s.server.(labeledWriter); ok {
+		_, err = w.WriteSiteAs(ctx, site.Name, edit.Content, "cert.install", summary)
+	} else {
+		_, err = s.server.WriteSite(ctx, site.Name, edit.Content)
+	}
+	if err != nil {
+		return nil, err
+	}
+	for _, c := range res.Changes {
+		sink.Output(c)
+	}
+	return res, nil
+}
+
+// coversAll reports whether every wanted name is covered by one of the certificate's names (and wanted is not empty).
+func coversAll(certNames, wanted []string) bool {
+	if len(wanted) == 0 {
+		return false
+	}
+	for _, w := range wanted {
+		ok := false
+		for _, c := range certNames {
+			ok = ok || coveredBy(c, w)
+		}
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
 // Renew runs `certbot renew` (name "" = all lineages, else --cert-name).
 func (s *Service) Renew(ctx context.Context, name string, dryRun bool, sink progress.Sink) error {
+	return s.RenewWith(ctx, RenewRequest{Name: name, DryRun: dryRun}, sink)
+}
+
+// RenewWith is Renew with every option.
+func (s *Service) RenewWith(ctx context.Context, req RenewRequest, sink progress.Sink) error {
+	name, dryRun := req.Name, req.DryRun
 	sink = progress.Or(sink)
 	if err := s.requireCertbot(); err != nil {
 		return err
@@ -407,6 +610,12 @@ func (s *Service) Renew(ctx context.Context, name string, dryRun bool, sink prog
 	}
 	if dryRun {
 		args = append(args, "--dry-run")
+	}
+	if req.Server == "" {
+		req.Server = os.Getenv(EnvACMEServer)
+	}
+	if req.Server != "" {
+		args = append(args, "--server", req.Server)
 	}
 	if name != "" {
 		sink.Step(fmt.Sprintf("Renewing certificate %s...", name))
@@ -442,15 +651,23 @@ func (s *Service) Delete(ctx context.Context, name string, sink progress.Sink) e
 	if cert == nil {
 		return apperr.BadArg("Certificate not found: %s.", name).WithHint("List the certbot certificates with `webman cert list`.")
 	}
-	var enabled []string
+	var enabled, disabled []string
 	for _, site := range sites {
-		if site.Enabled && lineageOf(site.SSLCertificate) == name {
+		if lineageOf(site.SSLCertificate) != name {
+			continue
+		}
+		if site.Enabled {
 			enabled = append(enabled, site.Name)
+		} else {
+			disabled = append(disabled, site.Name)
 		}
 	}
 	if len(enabled) > 0 {
 		return apperr.BadArg("Certificate %s is still used by enabled site(s): %s.", name, strings.Join(enabled, ", ")).
 			WithHint("Disable those sites or point them at another certificate first, or nginx will fail to load.")
+	}
+	if len(disabled) > 0 {
+		sink.Step(fmt.Sprintf("Warning: disabled site(s) %s still reference this certificate and were left alone; enabling them will fail until they get another one.", strings.Join(disabled, ", ")))
 	}
 	sink.Step(fmt.Sprintf("Deleting certificate %s...", name))
 	out, err := s.exec.Run(ctx, priv.Command{Name: "certbot", Args: []string{"delete", "--cert-name", name, "-n"}}, sink)
